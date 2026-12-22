@@ -1,5 +1,11 @@
 # Repository handoff
 
+## Numeric pill opens on `Tab` again (`fix/numeric-pill-tab` from `92852a2`) — 22 December 2026
+
+No physics, solver or file-format change.
+
+- **`Tab` did not open the numeric pill (`src/atelier/board.rs`, `src/atelier.rs`):** egui 0.36 turns a `Tab` press into a focus move in `Memory::begin_pass`, and the first focusable widget drawn that frame (a toolbar button, or the board canvas, whose `Sense::click_and_drag()` is focusable) took the focus before `tick_numeric_hud` ran. Its `egui_wants_keyboard_input()` guard then saw a focused widget and ignored the key, so the pill never opened in the app (observed in the 0.2.9 Windows release). `Atelier::ui` now calls `board::reserve_tab_for_numeric_hud` before drawing anything: when the pointer was over the board last frame (`AuthoringUi::board_hovered`), the tool can open the pill, nothing has focus and `Tab` was pressed, it cancels the pending focus move with `move_focus(FocusDirection::None)`. With a text field focused, `Tab` still belongs to egui. Test: `board::tests::numeric_hud_opens_on_tab_after_focusable_widgets` (draws a button and the canvas before the tick; fails without the reservation).
+
 ## v0.2.9 community fixes (`t3/v029-comunidad` from `89979c7`) — 18 December 2026
 
 No physics, solver or file-format change.

@@ -118,6 +118,8 @@ pub(super) struct AuthoringUi {
     pub hover: super::hover::HoverState,
     /// The numbers typed beside the pointer while drawing (`Tab` on the 2D board).
     pub numeric_hud: Option<super::board_hud::CursorNumericHud>,
+    /// The pointer was over the drawing board last frame; read and cleared at frame start.
+    pub board_hovered: bool,
     pub replace: bool,
     pub ends: Vec<BoundaryRef>,
     /// Where each of `ends` was clicked, along its boundary (0 at its start, 1 at its end).

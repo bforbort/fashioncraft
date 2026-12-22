@@ -815,6 +815,43 @@ fn hud_field_id(k: usize) -> egui::Id {
     egui::Id::new(("board.hud.field", k))
 }
 
+/// Whether `Tab` would open the numeric pill for the current tool and draft.
+fn numeric_hud_can_open(authoring: &super::authoring_ui::AuthoringUi) -> bool {
+    let line =
+        matches!(authoring.tool, Tool::Draw | Tool::InternalLine) && !authoring.draft.is_empty();
+    line || authoring.tool == Tool::Rectangle
+}
+
+/// egui turns a `Tab` press into a focus move at the start of the frame, and the first
+/// focusable widget drawn (a toolbar button, or the board canvas itself) takes that focus
+/// before `tick_numeric_hud` runs. Call before any widget is drawn: when `Tab` is meant for
+/// the pill, cancel the pending focus move so it reaches the board.
+pub(super) fn reserve_tab_for_numeric_hud(
+    authoring: &mut super::authoring_ui::AuthoringUi,
+    ctx: &egui::Context,
+) {
+    let hovered = std::mem::take(&mut authoring.board_hovered);
+    if !hovered || authoring.numeric_hud.is_some() || !numeric_hud_can_open(authoring) {
+        return;
+    }
+    let tab = ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none()
+            )
+        })
+    });
+    if tab && !ctx.egui_wants_keyboard_input() {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+}
+
 /// Pure numeric-pill frame update; returns `(pill_open, commit_rectangle)`.
 fn tick_numeric_hud(
     authoring: &mut super::authoring_ui::AuthoringUi,
@@ -2820,6 +2857,7 @@ impl Atelier {
         } else {
             None
         };
+        self.authoring.board_hovered = response.hover_pos().is_some();
         let hud_open = self.numeric_hud_tick(ui.ctx(), rect, &response);
         if self.authoring.tool == Tool::Graphic {
             self.graphic_tool_events(&response, rect);
@@ -6852,6 +6890,60 @@ mod tests {
                 contrast_ratio(bar.ink, chip_bg)
             );
         }
+    }
+
+    /// In the app, toolbar buttons and the focusable board canvas are drawn before the pill's
+    /// tick; egui hands them the `Tab` focus move unless it is reserved at frame start.
+    #[test]
+    fn numeric_hud_opens_on_tab_after_focusable_widgets() {
+        let rect = canvas(900., 700.);
+        let frame = |reserve: bool| {
+            let ctx = egui::Context::default();
+            let mut authoring = super::super::authoring_ui::AuthoringUi {
+                tool: Tool::Draw,
+                draft: vec![DVec2::new(0.1, 0.1)],
+                tangents: vec![DVec2::ZERO],
+                board_hovered: true,
+                ..Default::default()
+            };
+            let mut open = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    if reserve {
+                        reserve_tab_for_numeric_hud(&mut authoring, ui.ctx());
+                    }
+                    let _ = ui.button("Pen");
+                    let _ = ui.interact(
+                        rect,
+                        ui.id().with("pattern-canvas"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let hover = Some(egui::pos2(300., 300.));
+                    open = tick_numeric_hud(&mut authoring, ui.ctx(), rect, hover).0;
+                },
+            );
+            out.textures_delta.clear();
+            (open, ctx.memory(|m| m.focused()))
+        };
+        let (open, _) = frame(false);
+        assert!(
+            !open,
+            "without the reservation a toolbar button takes the Tab"
+        );
+        let (open, focused) = frame(true);
+        assert!(open, "Tab over the board must open the pill");
+        assert_eq!(focused, Some(hud_field_id(0)));
     }
 
     #[test]
