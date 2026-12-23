@@ -174,11 +174,27 @@ pub(super) struct InsertHint {
     pub edge: String,
     /// Material position of the insertion point, in board coordinates.
     pub point: DVec2,
-    /// Material position of the clickable `+` badge. It sits just outside the
-    /// boundary so that clicking the boundary itself still selects it.
-    pub badge: DVec2,
     /// Material arclength from the boundary's first endpoint, in metres.
     pub at_m: f64,
+    /// Unit normal of the boundary at `point`, pointing out of the piece, in
+    /// board coordinates.
+    pub outward: DVec2,
+    /// The whole boundary in board coordinates, from its first endpoint.
+    pub path: Vec<DVec2>,
+}
+
+/// Screen distance of the clickable `+` badge from its insertion point. The
+/// badge sits on the outward normal, so moving straight to it keeps the same
+/// projection on the boundary, and clicking the boundary still selects it.
+const INSERT_BADGE_OFFSET_PX: f32 = 20.;
+
+impl InsertHint {
+    fn badge_screen(&self, board: &Board, rect: egui::Rect) -> egui::Pos2 {
+        let on_edge = board.screen(rect, self.point);
+        let direction =
+            (board.screen(rect, self.point + self.outward * 1e-3) - on_edge).normalized();
+        on_edge + direction * INSERT_BADGE_OFFSET_PX
+    }
 }
 
 /// Summed length of an open polyline, in metres.
@@ -815,17 +831,35 @@ fn hud_field_id(k: usize) -> egui::Id {
     egui::Id::new(("board.hud.field", k))
 }
 
-/// Pure numeric-pill frame update; returns `(pill_open, commit_rectangle)`.
+/// What an `Enter` in the numeric pill asks the board to commit.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum HudCommit {
+    /// The rectangle now in the draft.
+    Rectangle,
+    /// A point inserted on a contour boundary.
+    Insert {
+        panel: String,
+        edge: String,
+        at_m: f64,
+    },
+}
+
+/// Pure numeric-pill frame update; returns whether the pill is open and what to commit.
 fn tick_numeric_hud(
     authoring: &mut super::authoring_ui::AuthoringUi,
     ctx: &egui::Context,
     rect: egui::Rect,
     hover_pos: Option<egui::Pos2>,
-) -> (bool, bool) {
-    use super::board_hud::{CursorNumericHud, HudEvent, HudMode};
+) -> (bool, Option<HudCommit>) {
+    use super::board_hud::{CursorNumericHud, EdgeTarget, HudEvent, HudMode};
     let tool = authoring.tool;
     let line = matches!(tool, Tool::Draw | Tool::InternalLine) && !authoring.draft.is_empty();
     let rectangle = tool == Tool::Rectangle;
+    let insert = if tool == Tool::Edit {
+        authoring.board.insert_hint.clone()
+    } else {
+        None
+    };
     let pointer = authoring
         .board
         .hover_snap
@@ -834,18 +868,29 @@ fn tick_numeric_hud(
         .or_else(|| hover_pos.map(|pos| authoring.board.world(rect, pos)));
     if authoring.numeric_hud.is_none() {
         let typing = ctx.egui_wants_keyboard_input();
-        if !(line || rectangle) || typing {
-            return (false, false);
+        if !(line || rectangle || insert.is_some()) || typing {
+            return (false, None);
         }
         let Some(pointer) = pointer else {
-            return (false, false);
+            return (false, None);
         };
         if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-            return (false, false);
+            return (false, None);
         }
         let hud = if line {
             let anchor = *authoring.draft.last().unwrap();
             CursorNumericHud::open(HudMode::LenAngle, anchor, pointer)
+        } else if let Some(hint) = insert {
+            // Distances run from the end nearer the pointer.
+            let from_end = hint.at_m > polyline_length(&hint.path) / 2.;
+            let edge = EdgeTarget {
+                panel: hint.panel,
+                edge: hint.edge,
+                path: hint.path,
+                from_end,
+            };
+            authoring.board.insert_hint = None;
+            CursorNumericHud::open_on_edge(edge, pointer)
         } else {
             // A rectangle being dragged keeps its first corner; else it starts here.
             let anchor = match &authoring.board.drag {
@@ -864,11 +909,12 @@ fn tick_numeric_hud(
     let still = match authoring.numeric_hud.as_ref().map(|h| h.mode) {
         Some(HudMode::LenAngle) => line,
         Some(HudMode::Size) => rectangle,
+        Some(HudMode::EdgeDistance) => tool == Tool::Edit,
         None => false,
     };
     if !still {
         authoring.numeric_hud = None;
-        return (false, false);
+        return (false, None);
     }
     let hud_focused = ctx.memory(|m| m.has_focus(hud_field_id(0)) || m.has_focus(hud_field_id(1)));
     let hud = authoring.numeric_hud.as_mut().unwrap();
@@ -876,7 +922,7 @@ fn tick_numeric_hud(
         hud.follow(pointer);
     }
     if !hud_focused {
-        return (true, false);
+        return (true, None);
     }
     let (tab, enter, escape) = ctx.input_mut(|i| {
         (
@@ -892,16 +938,16 @@ fn tick_numeric_hud(
     }
     let pointer = pointer.unwrap_or(hud.anchor);
     match event {
-        HudEvent::None => (true, false),
+        HudEvent::None => (true, None),
         HudEvent::Cancel => {
             authoring.numeric_hud = None;
             ctx.memory_mut(|m| m.surrender_focus(hud_field_id(0)));
             ctx.memory_mut(|m| m.surrender_focus(hud_field_id(1)));
-            (false, false)
+            (false, None)
         }
         HudEvent::Commit => {
             let hud = authoring.numeric_hud.clone().unwrap();
-            let mut commit_rectangle = false;
+            let mut commit = None;
             match hud.mode {
                 HudMode::LenAngle => match hud.resolve_point(pointer) {
                     Some(p) if authoring.draft.len() < 64 => {
@@ -919,15 +965,29 @@ fn tick_numeric_hud(
                         authoring.draft = corners.to_vec();
                         authoring.tangents = vec![DVec2::ZERO; 4];
                         authoring.numeric_hud = None;
-                        commit_rectangle = true;
+                        commit = Some(HudCommit::Rectangle);
                     }
                     None => {
                         authoring.numeric_hud.as_mut().unwrap().error =
                             Some("Type a width and a height of at least 1 mm");
                     }
                 },
+                HudMode::EdgeDistance => match (hud.resolve_edge_distance(pointer), hud.edge) {
+                    (Some(distance), Some(edge)) => {
+                        commit = Some(HudCommit::Insert {
+                            at_m: edge.at_m(distance),
+                            panel: edge.panel,
+                            edge: edge.edge,
+                        });
+                        authoring.numeric_hud = None;
+                    }
+                    _ => {
+                        authoring.numeric_hud.as_mut().unwrap().error =
+                            Some("Type a distance that falls inside the boundary");
+                    }
+                },
             }
-            (authoring.numeric_hud.is_some(), commit_rectangle)
+            (authoring.numeric_hud.is_some(), commit)
         }
     }
 }
@@ -974,6 +1034,17 @@ fn show_numeric_hud(
                 );
             }
         }
+        HudMode::EdgeDistance => {
+            if let Some(edge) = &hud.edge {
+                let origin = board.screen(rect, edge.origin());
+                painter.circle_filled(origin, 4., accent);
+                if let Some(distance) = hud.resolve_edge_distance(pointer) {
+                    let p = board.screen(rect, edge.point(distance));
+                    painter.circle_stroke(p, 5., Stroke::new(2., accent));
+                    painter.circle_filled(p, 2., accent);
+                }
+            }
+        }
     }
     let at = ctx
         .pointer_hover_pos()
@@ -988,6 +1059,8 @@ fn show_numeric_hud(
     );
     let labels = hud.labels();
     let units = hud.units();
+    let field_count = hud.field_count();
+    let edge_length_mm = hud.edge.as_ref().map(|edge| edge.length() * 1000.);
     egui::Area::new(egui::Id::new("board.hud"))
         .order(egui::Order::Foreground)
         .fixed_pos(at)
@@ -1001,7 +1074,7 @@ fn show_numeric_hud(
                 .shadow(visuals.popup_shadow)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for k in 0..2 {
+                        for k in 0..field_count {
                             let field = &mut hud.fields[k];
                             let label = if field.locked {
                                 format!("{} ✓", labels[k])
@@ -1027,17 +1100,24 @@ fn show_numeric_hud(
                             }
                             ui.label(egui::RichText::new(units[k]).small().weak());
                         }
+                        if let Some(length) = edge_length_mm {
+                            ui.label(
+                                egui::RichText::new(format!("/ {length:.1} mm"))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     });
+                    let help = if edge_length_mm.is_some() {
+                        "From the marked end · Enter inserts a point · Esc cancels"
+                    } else {
+                        "Tab locks and moves on · Enter places · Esc cancels"
+                    };
                     let hint = match hud.error {
                         Some(error) => egui::RichText::new(i18n::tr(lang, error))
                             .small()
                             .color(visuals.error_fg_color),
-                        None => egui::RichText::new(i18n::tr(
-                            lang,
-                            "Tab locks and moves on · Enter places · Esc cancels",
-                        ))
-                        .small()
-                        .weak(),
+                        None => egui::RichText::new(i18n::tr(lang, help)).small().weak(),
                     };
                     ui.label(hint);
                 });
@@ -2813,13 +2893,15 @@ impl Atelier {
                 .resolve_snap(rect, pos, &geometry, reference, angle_lock, suspended)
         });
         self.authoring.board.hover_snap = hover_snap;
-        self.authoring.board.insert_hint = if self.authoring.tool == Tool::Edit {
-            response
-                .hover_pos()
-                .and_then(|pos| self.segment_hit(rect, pos))
-        } else {
-            None
-        };
+        self.authoring.board.insert_hint =
+            if self.authoring.tool == Tool::Edit && self.authoring.numeric_hud.is_none() {
+                response.hover_pos().and_then(|pos| {
+                    self.held_insert_hint(rect, pos)
+                        .or_else(|| self.segment_hit(rect, pos))
+                })
+            } else {
+                None
+            };
         let hud_open = self.numeric_hud_tick(ui.ctx(), rect, &response);
         if self.authoring.tool == Tool::Graphic {
             self.graphic_tool_events(&response, rect);
@@ -2877,19 +2959,25 @@ impl Atelier {
         }
     }
     /// The numeric pill's frame: `Tab` opens it while a Pen or internal-line contour is under
-    /// way or with the Rectangle tool; its keys are read before the fields are drawn. Whether
-    /// it is open, in which case the board's own clicks wait.
+    /// way, with the Rectangle tool, or over a boundary's insert marker with the Edit tool;
+    /// its keys are read before the fields are drawn. Whether it is open, in which case the
+    /// board's own clicks wait.
     fn numeric_hud_tick(
         &mut self,
         ctx: &egui::Context,
         rect: egui::Rect,
         response: &egui::Response,
     ) -> bool {
-        let (open, create_rect) =
-            tick_numeric_hud(&mut self.authoring, ctx, rect, response.hover_pos());
-        if create_rect {
+        let (open, commit) = tick_numeric_hud(&mut self.authoring, ctx, rect, response.hover_pos());
+        match commit {
             // One edit, one undo step.
-            self.create_polygon();
+            Some(HudCommit::Rectangle) => {
+                self.create_polygon();
+            }
+            Some(HudCommit::Insert { panel, edge, at_m }) => {
+                self.edit(Command::SplitBoundary { panel, edge, at_m });
+            }
+            None => {}
         }
         open
     }
@@ -3341,17 +3429,6 @@ impl Atelier {
             let Some(poly) = self.board_polygon(i) else {
                 continue;
             };
-            let origin = self.board_origin(i);
-            let angle = self.board_angle(i);
-            // Local rest coordinates to board material coordinates.
-            let placed = |uv: DVec2| origin + authoring::rotate_2d(uv, angle);
-            let screen = |uv: DVec2| self.authoring.board.screen(rect, placed(uv));
-            let centroid = poly.points.iter().fold(DVec2::ZERO, |sum, p| sum + *p)
-                / poly.points.len().max(1) as f64;
-            let placed_centroid = placed(centroid);
-            // The badge offset is 18 screen pixels, expressed in material metres so
-            // it stays the same size at every zoom.
-            let offset_m = 18. / self.authoring.board.scale.max(1.) as f64;
             for (k, name) in poly.edges.iter().enumerate() {
                 // The split command refuses a boundary that carries a stored
                 // target or belongs to a seam, so the badge is not offered there.
@@ -3361,39 +3438,106 @@ impl Atelier {
                 {
                     continue;
                 }
-                let Ok(points) = poly.edge_points(k) else {
-                    continue;
-                };
-                let total: f64 = points
-                    .windows(2)
-                    .map(|pair| pair[0].distance(pair[1]))
-                    .sum();
-                let mut along = 0.;
-                for pair in points.windows(2) {
-                    let (a, b) = (pair[0], pair[1]);
-                    let (start, end) = (screen(a), screen(b));
-                    let d = end - start;
-                    let t = ((pos - start).dot(d) / d.length_sq().max(1e-12)).clamp(0., 1.);
-                    let distance = pos.distance(start + d * t);
-                    let length = a.distance(b);
-                    let at_m = along + length * t as f64;
-                    if distance < best && at_m > 1e-4 && at_m < total - 1e-4 {
-                        best = distance;
-                        let point = placed(a + (b - a) * t as f64);
-                        let outward = (point - placed_centroid).normalize_or_zero();
-                        hit = Some(InsertHint {
-                            panel: panel.id.clone(),
-                            edge: name.clone(),
-                            point,
-                            badge: point + outward * offset_m,
-                            at_m,
-                        });
-                    }
-                    along += length;
+                if let Some((distance, candidate)) = self.edge_insert_hit(i, k, rect, pos)
+                    && distance < best
+                {
+                    best = distance;
+                    hit = Some(candidate);
                 }
             }
         }
         hit
+    }
+    /// Projection of the pointer onto contour boundary `k` of panel `i`: the
+    /// screen distance to it and the insertion it gives. Positions within
+    /// 0.1 mm of either corner give none.
+    fn edge_insert_hit(
+        &self,
+        i: usize,
+        k: usize,
+        rect: egui::Rect,
+        pos: egui::Pos2,
+    ) -> Option<(f32, InsertHint)> {
+        let poly = self.board_polygon(i)?;
+        let name = poly.edges.get(k)?;
+        let points = poly.edge_points(k).ok()?;
+        let origin = self.board_origin(i);
+        let angle = self.board_angle(i);
+        // Local rest coordinates to board material coordinates.
+        let placed = |uv: DVec2| origin + authoring::rotate_2d(uv, angle);
+        let screen = |uv: DVec2| self.authoring.board.screen(rect, placed(uv));
+        let total = polyline_length(&points);
+        let n = poly.points.len();
+        let area: f64 = (0..n)
+            .map(|j| poly.points[j].perp_dot(poly.points[(j + 1) % n]))
+            .sum();
+        let mut along = 0.;
+        let mut best: Option<(f32, InsertHint)> = None;
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (start, end) = (screen(a), screen(b));
+            let d = end - start;
+            let t = ((pos - start).dot(d) / d.length_sq().max(1e-12)).clamp(0., 1.);
+            let distance = pos.distance(start + d * t);
+            let length = a.distance(b);
+            let at_m = along + length * t as f64;
+            if best.as_ref().is_none_or(|(d, _)| distance < *d)
+                && at_m > 1e-4
+                && at_m < total - 1e-4
+            {
+                best = Some((
+                    distance,
+                    InsertHint {
+                        panel: self.project.template.panels[i].id.clone(),
+                        edge: name.clone(),
+                        point: placed(a + (b - a) * t as f64),
+                        at_m,
+                        outward: authoring::rotate_2d(
+                            (b - a).perp().normalize_or_zero() * -area.signum(),
+                            angle,
+                        ),
+                        path: Vec::new(),
+                    },
+                ));
+            }
+            along += length;
+        }
+        best.map(|(distance, mut hint)| {
+            hint.path = points.iter().map(|p| placed(*p)).collect();
+            (distance, hint)
+        })
+    }
+    /// The current insert hint, kept while the pointer travels from the boundary
+    /// to its `+` badge. The badge sits farther out than the boundary snap
+    /// distance, so recomputing the hint there would drop or slide it away.
+    fn held_insert_hint(&self, rect: egui::Rect, pos: egui::Pos2) -> Option<InsertHint> {
+        let hint = self.authoring.board.insert_hint.as_ref()?;
+        let on_edge = self.authoring.board.screen(rect, hint.point);
+        let badge = hint.badge_screen(&self.authoring.board, rect);
+        if pos.distance(on_edge) <= SNAP_EDGE_PX
+            || segment_distance(pos, on_edge, badge) > SNAP_POINT_PX
+        {
+            return None;
+        }
+        let i = self
+            .project
+            .template
+            .panels
+            .iter()
+            .position(|p| p.id == hint.panel)?;
+        if self.board_locked(&hint.panel) {
+            return None;
+        }
+        let poly = self.board_polygon(i)?;
+        let k = poly.edges.iter().position(|name| *name == hint.edge)?;
+        let points = poly.edge_points(k).ok()?;
+        let total = polyline_length(&points);
+        if total <= 0. {
+            return None;
+        }
+        let uv = fashioncraft::garment::curves::arclength_point(&points, hint.at_m / total);
+        let point = self.board_origin(i) + authoring::rotate_2d(uv, self.board_angle(i));
+        (point.distance(hint.point) < 1e-9).then(|| hint.clone())
     }
     /// Insert a point when the visible `+` badge is clicked. Returns true when
     /// the click belonged to the badge and must not select anything else. The
@@ -3402,7 +3546,7 @@ impl Atelier {
         let Some(hint) = self.authoring.board.insert_hint.clone() else {
             return false;
         };
-        let badge = self.authoring.board.screen(rect, hint.badge);
+        let badge = hint.badge_screen(&self.authoring.board, rect);
         if badge.distance(pos) > SNAP_POINT_PX {
             return false;
         }
@@ -3411,6 +3555,29 @@ impl Atelier {
             edge: hint.edge,
             at_m: hint.at_m,
         })
+    }
+    /// Shift+click on a contour boundary in the Edit tool inserts a point where
+    /// the click lands. Returns true when the click was such an insertion, even
+    /// when the split is refused (the edit reports why in the status).
+    fn shift_click_insert(&mut self, rect: egui::Rect, pos: egui::Pos2, shift: bool) -> bool {
+        if !shift || self.authoring.tool != Tool::Edit {
+            return false;
+        }
+        let Some(hit) = self.board_hit(rect, pos) else {
+            return false;
+        };
+        let Part::Edge(k) = hit.part else {
+            return false;
+        };
+        let Some((_, hint)) = self.edge_insert_hit(hit.index, k, rect, pos) else {
+            return false;
+        };
+        self.edit(Command::SplitBoundary {
+            panel: hint.panel,
+            edge: hint.edge,
+            at_m: hint.at_m,
+        });
+        true
     }
     /// Open the 2D selection context menu when right-clicking an internal line/shape,
     /// a sewn boundary, or a piece whose internal line/shape or seam is already selected.
@@ -3819,6 +3986,9 @@ impl Atelier {
                 self.place_trim_at(rect, pos);
             } else if self.insert_hint_clicked(rect, pos) {
                 // Consumed by the visible insert marker.
+            } else if self.shift_click_insert(rect, pos, response.ctx.input(|i| i.modifiers.shift))
+            {
+                // Consumed by Shift+click point insertion.
             } else if let Some((panel, k)) = self.delete_badge_at(rect, pos) {
                 self.edit(Command::RemovePoint { panel, point: k });
             } else if matches!(self.authoring.tool, Tool::Draw | Tool::InternalLine) {
@@ -5435,7 +5605,7 @@ impl Atelier {
             && let Some(hint) = &board.insert_hint
         {
             let on_edge = board.screen(rect, hint.point);
-            let at = board.screen(rect, hint.badge);
+            let at = hint.badge_screen(board, rect);
             let color = Color32::from_rgb(0x00, 0x8A, 0x66);
             painter.line_segment([on_edge, at], Stroke::new(1., color));
             painter.circle_filled(on_edge, 3., color);
@@ -6854,6 +7024,108 @@ mod tests {
         }
     }
 
+    /// With the Edit tool over an insert marker, Tab opens a one-field distance pill measured
+    /// from the boundary's nearer end, and Enter asks for the split at that exact arclength.
+    #[test]
+    fn numeric_hud_inserts_a_point_at_a_typed_edge_distance() {
+        let ctx = egui::Context::default();
+        let rect = canvas(900., 700.);
+        let path = vec![DVec2::ZERO, DVec2::new(0.06, 0.), DVec2::new(0.1, 0.)];
+        let mut authoring = super::super::authoring_ui::AuthoringUi {
+            tool: Tool::Edit,
+            ..Default::default()
+        };
+        authoring.board.insert_hint = Some(InsertHint {
+            panel: "front".into(),
+            edge: "edge_2".into(),
+            point: DVec2::new(0.08, 0.),
+            at_m: 0.08,
+            outward: DVec2::Y,
+            path: path.clone(),
+        });
+        let hover = egui::pos2(300., 300.);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |authoring: &mut super::super::authoring_ui::AuthoringUi,
+                     events: Vec<egui::Event>| {
+            let mut result = (false, None);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = tick_numeric_hud(authoring, ui.ctx(), rect, Some(hover));
+                    if result.0 {
+                        show_numeric_hud(authoring, i18n::Language::English, ui.ctx(), rect);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            result
+        };
+        let (open, _) = frame(
+            &mut authoring,
+            vec![egui::Event::PointerMoved(hover), key(egui::Key::Tab)],
+        );
+        assert!(open, "Tab over an insert marker must open the pill");
+        let hud = authoring.numeric_hud.as_ref().unwrap();
+        assert_eq!(hud.field_count(), 1);
+        assert!(
+            hud.edge.as_ref().is_some_and(|edge| edge.from_end),
+            "the marker sits nearer the last endpoint"
+        );
+        {
+            let hud = authoring.numeric_hud.as_mut().unwrap();
+            hud.fields[0].text = "12.5".into();
+            hud.typed(0);
+        }
+        ctx.memory_mut(|m| m.request_focus(hud_field_id(0)));
+        let (open, commit) = frame(&mut authoring, vec![key(egui::Key::Enter)]);
+        assert!(!open && authoring.numeric_hud.is_none());
+        let Some(HudCommit::Insert { panel, edge, at_m }) = commit else {
+            panic!("Enter must ask for an insertion, got {commit:?}");
+        };
+        assert_eq!((panel.as_str(), edge.as_str()), ("front", "edge_2"));
+        assert!((at_m - (0.1 - 0.0125)).abs() < 1e-12, "{at_m}");
+
+        // A distance beyond the boundary is refused and the pill stays open.
+        authoring.board.insert_hint = Some(InsertHint {
+            panel: "front".into(),
+            edge: "edge_2".into(),
+            point: DVec2::new(0.02, 0.),
+            at_m: 0.02,
+            outward: DVec2::Y,
+            path,
+        });
+        frame(
+            &mut authoring,
+            vec![egui::Event::PointerMoved(hover), key(egui::Key::Tab)],
+        );
+        assert!(
+            authoring
+                .numeric_hud
+                .as_ref()
+                .and_then(|hud| hud.edge.as_ref())
+                .is_some_and(|edge| !edge.from_end)
+        );
+        {
+            let hud = authoring.numeric_hud.as_mut().unwrap();
+            hud.fields[0].text = "200".into();
+            hud.typed(0);
+        }
+        ctx.memory_mut(|m| m.request_focus(hud_field_id(0)));
+        let (open, commit) = frame(&mut authoring, vec![key(egui::Key::Enter)]);
+        assert!(open && commit.is_none());
+        assert!(authoring.numeric_hud.as_ref().unwrap().error.is_some());
+    }
+
     #[test]
     fn numeric_hud_yields_keys_when_focus_moves_to_another_field() {
         let ctx = egui::Context::default();
@@ -6876,7 +7148,7 @@ mod tests {
                          chat: &mut String,
                          events: Vec<egui::Event>,
                          probe_key: Option<egui::Key>| {
-            let mut result = (false, false);
+            let mut result = (false, None);
             let mut key_still_available = false;
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -6910,7 +7182,7 @@ mod tests {
             vec![key_event(egui::Key::Tab)],
             None,
         );
-        assert!(open && !committed);
+        assert!(open && committed.is_none());
         assert!(authoring.numeric_hud.is_some());
         // Give the rectangle a valid non-zero size so Enter would commit if stolen.
         {
@@ -6928,7 +7200,7 @@ mod tests {
             let ((open, committed), available) =
                 run_frame(&mut authoring, &mut chat, vec![key_event(key)], Some(key));
             assert!(
-                open && !committed,
+                open && committed.is_none(),
                 "key {key:?} must not commit or close the pill while another widget has focus"
             );
             assert!(
@@ -6942,7 +7214,7 @@ mod tests {
         // 3. Clicking/focusing field 1 syncs hud.focus in show_numeric_hud.
         ctx.memory_mut(|m| m.request_focus(hud_field_id(1)));
         let ((open, committed), _) = run_frame(&mut authoring, &mut chat, vec![], None);
-        assert!(open && !committed);
+        assert!(open && committed.is_none());
         assert_eq!(authoring.numeric_hud.as_ref().unwrap().focus, 1);
 
         // 4. Returning focus to field 0 and pressing Enter commits the rectangle.
@@ -6954,7 +7226,7 @@ mod tests {
             Some(egui::Key::Enter),
         );
         assert!(
-            !open && committed,
+            !open && committed == Some(HudCommit::Rectangle),
             "Enter in HUD field 0 must commit the rectangle"
         );
         assert!(!available, "HUD must consume Enter when it owns focus");
