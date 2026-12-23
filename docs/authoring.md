@@ -245,8 +245,6 @@ The insert point stays at the hovered place while the pointer moves from the edg
 
 **Shift+click** on a contour edge inserts a point at the click. A Shift+click close enough to a corner to pick the point still adds that point to the selection. The badge is offered on unsewn boundaries with no stored target length. Shift+click still asks for the split on a sewn or targeted boundary, and the command accepts or refuses it under the rules in [Editing sewn boundaries](#editing-sewn-boundaries). A refused split leaves the document unchanged and reports the reason in the status line.
 
-With the insert badge visible, **Tab** opens a one-field pill beside the pointer. The distance is in millimetres from the boundary end nearer the pointer, and that end is marked on the board. Until a value is typed, the field follows the pointer's projection on the boundary. Typing a value, or **Tab** again, locks it. **Enter** inserts a point at that distance when the distance is more than 0.1 mm from both ends. A distance outside the boundary is refused and the pill stays open. **Esc** closes the pill and leaves the contour unchanged. Leaving **Edit** also closes the pill. While the pill is open, board clicks wait.
-
 Each successful insert is one undo step. Ctrl+Z removes the new point. Save/Open keeps the split geometry.
 
 ### Editing sewn boundaries

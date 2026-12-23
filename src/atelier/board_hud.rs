@@ -4,10 +4,6 @@
 //! in and moves to the other one, `Enter` places the point (or makes the rectangle as one
 //! edit, one undo step) and `Esc` closes the pill and keeps the tool. Fields left alone follow
 //! the pointer. Millimetres and degrees in the pill, metres in the model.
-//!
-//! With the Edit tool, `Tab` over a boundary's insert marker opens a one-field pill instead:
-//! the distance along that boundary, from its end nearer the pointer, where `Enter` inserts
-//! a point.
 use glam::DVec2;
 
 /// What the pill asks for.
@@ -18,78 +14,6 @@ pub(super) enum HudMode {
     LenAngle,
     /// Width and height (mm) from the anchor corner.
     Size,
-    /// Distance (mm) along a boundary from one of its ends.
-    EdgeDistance,
-}
-
-/// The boundary an `EdgeDistance` pill inserts a point on.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct EdgeTarget {
-    pub panel: String,
-    pub edge: String,
-    /// The boundary in board coordinates (metres), from its first endpoint.
-    pub path: Vec<DVec2>,
-    /// Distances run from the boundary's last endpoint rather than its first.
-    pub from_end: bool,
-}
-
-impl EdgeTarget {
-    /// Arclength of the boundary, metres.
-    pub(super) fn length(&self) -> f64 {
-        self.path.windows(2).map(|p| p[0].distance(p[1])).sum()
-    }
-
-    /// The end distances are measured from.
-    pub(super) fn origin(&self) -> DVec2 {
-        let end = if self.from_end {
-            self.path.last()
-        } else {
-            self.path.first()
-        };
-        end.copied().unwrap_or_default()
-    }
-
-    /// Distance from the measuring end to the pointer's nearest projection, metres.
-    pub(super) fn distance_to(&self, pointer: DVec2) -> f64 {
-        let mut best = f64::INFINITY;
-        let mut at = 0.;
-        let mut along = 0.;
-        for pair in self.path.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let d = b - a;
-            let length = d.length();
-            let t = if length > 0. {
-                ((pointer - a).dot(d) / (length * length)).clamp(0., 1.)
-            } else {
-                0.
-            };
-            let distance = pointer.distance(a + d * t);
-            if distance < best {
-                best = distance;
-                at = along + length * t;
-            }
-            along += length;
-        }
-        if self.from_end { along - at } else { at }
-    }
-
-    /// Arclength from the boundary's first endpoint for a distance from the measuring end.
-    pub(super) fn at_m(&self, distance: f64) -> f64 {
-        if self.from_end {
-            self.length() - distance
-        } else {
-            distance
-        }
-    }
-
-    /// The board point at a distance from the measuring end.
-    pub(super) fn point(&self, distance: f64) -> DVec2 {
-        let length = self.length();
-        if length <= 0. {
-            return self.origin();
-        }
-        fashioncraft::garment::curves::arclength_point(&self.path, self.at_m(distance) / length)
-    }
 }
 
 /// One field of the pill.
@@ -142,8 +66,6 @@ pub(super) struct CursorNumericHud {
     pub anchor: DVec2,
     /// Why the last Enter was refused.
     pub error: Option<&'static str>,
-    /// The boundary of an `EdgeDistance` pill.
-    pub edge: Option<EdgeTarget>,
 }
 
 impl CursorNumericHud {
@@ -154,46 +76,17 @@ impl CursorNumericHud {
             focus: 0,
             anchor,
             error: None,
-            edge: None,
         };
         hud.follow(pointer);
         hud
     }
 
-    /// An `EdgeDistance` pill measuring along `edge` from its measuring end.
-    pub(super) fn open_on_edge(edge: EdgeTarget, pointer: DVec2) -> Self {
-        let mut hud = Self {
-            mode: HudMode::EdgeDistance,
-            fields: Default::default(),
-            focus: 0,
-            anchor: edge.origin(),
-            error: None,
-            edge: Some(edge),
-        };
-        hud.follow(pointer);
-        hud
-    }
-
-    /// How many fields the pill shows.
-    pub(super) fn field_count(&self) -> usize {
-        match self.mode {
-            HudMode::EdgeDistance => 1,
-            HudMode::LenAngle | HudMode::Size => 2,
-        }
-    }
-
-    /// The pointer's values, field by field: (mm, degrees), (mm, mm) or (mm, unused).
+    /// The pointer's values, field by field: (mm, degrees) or (mm, mm).
     pub(super) fn live(&self, pointer: DVec2) -> [f64; 2] {
         let d = pointer - self.anchor;
         match self.mode {
             HudMode::LenAngle => [d.length() * 1000., (-d.y).atan2(d.x).to_degrees()],
             HudMode::Size => [d.x * 1000., d.y * 1000.],
-            HudMode::EdgeDistance => [
-                self.edge
-                    .as_ref()
-                    .map_or(0., |edge| edge.distance_to(pointer) * 1000.),
-                0.,
-            ],
         }
     }
 
@@ -248,14 +141,6 @@ impl CursorNumericHud {
         Some([lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)])
     }
 
-    /// The insertion (EdgeDistance): the distance from the measuring end, metres; None when
-    /// unreadable or not at least 0.1 mm away from both ends.
-    pub(super) fn resolve_edge_distance(&self, pointer: DVec2) -> Option<f64> {
-        let edge = self.edge.as_ref()?;
-        let distance = self.values(pointer)[0]? / 1000.;
-        (distance > 1e-4 && distance < edge.length() - 1e-4).then_some(distance)
-    }
-
     /// The field typed into this frame.
     pub(super) fn typed(&mut self, k: usize) {
         self.fields[k].edited = true;
@@ -268,9 +153,7 @@ impl CursorNumericHud {
         if field.value().is_some() {
             field.locked = true;
         }
-        if self.field_count() == 2 {
-            self.focus = 1 - self.focus;
-        }
+        self.focus = 1 - self.focus;
     }
 
     /// Keys pressed this frame, in order: Tab, Enter or Escape.
@@ -292,7 +175,6 @@ impl CursorNumericHud {
         match self.mode {
             HudMode::LenAngle => ["L", "θ"],
             HudMode::Size => ["W", "H"],
-            HudMode::EdgeDistance => ["D", ""],
         }
     }
 
@@ -300,7 +182,6 @@ impl CursorNumericHud {
         match self.mode {
             HudMode::LenAngle => ["mm", "°"],
             HudMode::Size => ["mm", "mm"],
-            HudMode::EdgeDistance => ["mm", ""],
         }
     }
 }
@@ -374,40 +255,5 @@ mod tests {
         assert!((hi.x - lo.x - 0.48).abs() < 1e-9 && (hi.y - lo.y - 0.64).abs() < 1e-9);
         assert!((lo.y - 0.36).abs() < 1e-9 && (hi.x - 1.48).abs() < 1e-9);
         assert_eq!(hud.labels(), ["W", "H"]);
-    }
-
-    /// Edge distances follow the boundary's arclength from the measuring end, and only
-    /// distances strictly inside the boundary insert a point.
-    #[test]
-    fn cursor_numeric_hud_measures_along_an_edge() {
-        let edge = EdgeTarget {
-            panel: "p".into(),
-            edge: "edge_1".into(),
-            path: vec![DVec2::ZERO, DVec2::new(0.03, 0.), DVec2::new(0.03, 0.04)],
-            from_end: true,
-        };
-        assert!((edge.length() - 0.07).abs() < 1e-12);
-        assert_eq!(edge.origin(), DVec2::new(0.03, 0.04));
-        // The pointer beside the first leg projects 10 mm from the first endpoint.
-        let pointer = DVec2::new(0.01, 0.005);
-        assert!((edge.distance_to(pointer) - 0.06).abs() < 1e-12);
-        let mut hud = CursorNumericHud::open_on_edge(edge, pointer);
-        assert_eq!(hud.field_count(), 1);
-        assert_eq!(hud.fields[0].text, "60.0");
-        hud.fields[0].text = "25".into();
-        hud.typed(0);
-        hud.tab();
-        assert!(
-            hud.fields[0].locked && hud.focus == 0,
-            "one field: Tab stays"
-        );
-        let distance = hud.resolve_edge_distance(pointer).unwrap();
-        let edge = hud.edge.as_ref().unwrap();
-        assert!((edge.at_m(distance) - 0.045).abs() < 1e-12);
-        assert!((edge.point(distance) - DVec2::new(0.03, 0.015)).length() < 1e-12);
-        for refused in ["0", "70", "-5", "x"] {
-            hud.fields[0].text = refused.into();
-            assert!(hud.resolve_edge_distance(pointer).is_none(), "{refused}");
-        }
     }
 }
