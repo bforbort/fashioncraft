@@ -1104,7 +1104,8 @@ fn show_numeric_hud(
                             // An untouched field shows the pointer's value, which changes
                             // length as it follows; the whole of it stays selected (egui
                             // clamps the range) so typing replaces it.
-                            if edit.has_focus() && !field.locked && !field.edited {
+                            if edit.has_focus() && !edit.changed() && !field.locked && !field.edited
+                            {
                                 let mut state =
                                     egui::text_edit::TextEditState::load(ui.ctx(), edit.id)
                                         .unwrap_or_default();
@@ -7080,13 +7081,18 @@ mod tests {
             vec![egui::Event::PointerMoved(hover), key(egui::Key::Tab)],
         );
         assert!(authoring.numeric_hud.is_some());
-        frame(&mut authoring, vec![egui::Event::Text("145".into())]);
+        // One key per frame, as typed: only the first digit replaces the live value.
+        for digit in ["1", "4", "5"] {
+            frame(&mut authoring, vec![egui::Event::Text(digit.into())]);
+        }
         assert_eq!(
             authoring.numeric_hud.as_ref().unwrap().fields[0].text,
             "145"
         );
         frame(&mut authoring, vec![key(egui::Key::Tab)]);
-        frame(&mut authoring, vec![egui::Event::Text("90".into())]);
+        for digit in ["9", "0"] {
+            frame(&mut authoring, vec![egui::Event::Text(digit.into())]);
+        }
         let hud = authoring.numeric_hud.as_ref().unwrap();
         assert!(hud.fields[0].locked);
         assert_eq!(hud.fields[1].text, "90");
