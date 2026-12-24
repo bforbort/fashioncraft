@@ -788,6 +788,57 @@ pub(crate) fn segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
     p.distance(a + d * t)
 }
 
+/// True when `inner` sits inside `cut` as a sew line with a seam allowance: every inner
+/// point is on or inside the cut and within the 100 mm allowance limit, and every cut
+/// point is within the mitered allowance of the inner ring. A pocket or dart fails the
+/// cut-to-inner check because the cut corners stay far from it.
+fn follows_cut_as_sew(inner: &[DVec2], cut: &[DVec2]) -> bool {
+    const ON_M: f64 = 1e-4;
+    let max_allow = crate::garment::markings::MAX_ALLOWANCE_M;
+    if inner.len() < 3 || cut.len() < 3 {
+        return false;
+    }
+    if inner
+        .iter()
+        .any(|p| !inside(*p, cut) && ring_distance(*p, cut) > ON_M)
+    {
+        return false;
+    }
+    let mut inner_d: Vec<f64> = inner.iter().map(|p| ring_distance(*p, cut)).collect();
+    if inner_d.iter().any(|d| *d > max_allow + ON_M) {
+        return false;
+    }
+    inner_d.sort_by(|a, b| a.total_cmp(b));
+    let max_inner = inner_d[inner_d.len() - 1];
+    let (lo, hi) = cut.iter().fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    let cut_span = (hi - lo).length();
+    // Same 8× miter cap as cutting-contour miters, and at least 2 mm so a coincident
+    // sew/cut pair still matches after rounding. A pocket can sit 40 mm inside a
+    // 250 mm piece and still fall inside 8× that gap, so the cut-to-inner distance
+    // is also bounded by the allowance plus a quarter of the cut diagonal.
+    let cut_limit = (max_inner * 8.).max(0.002).min(max_inner + 0.25 * cut_span) + ON_M;
+    cut.iter().all(|p| ring_distance(*p, inner) <= cut_limit)
+}
+
+/// When layer 14 is empty, a unique closed layer-8 ring that follows the cut line is the
+/// sew line some exporters write with the internal lines.
+fn layer8_sew_index(internals: &[(Vec<DVec2>, bool)], cut: &[DVec2]) -> Option<usize> {
+    let mut found = None;
+    for (i, (points, closed)) in internals.iter().enumerate() {
+        if !*closed || !follows_cut_as_sew(points, cut) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(i);
+    }
+    found
+}
+
 /// A ring with the turn points that lie on its points; with none on it, its corners, any
 /// point the line turns more than 30 degrees at.
 fn ring(points: Vec<DVec2>, turns: &[DVec2], tolerance: f64) -> Ring {
@@ -859,6 +910,18 @@ fn piece(mut raw: Raw, scale: f64, tolerance: f64, issues: &mut Issues) -> Optio
             "11",
             "path",
             "Open cutout segment that closes no outline",
+        );
+    }
+    // Seamly2D and some other exporters put the sew line on layer 8 and leave layer 14 empty.
+    if raw.sew.is_empty()
+        && let Some(i) = layer8_sew_index(&raw.internal, &cut)
+    {
+        raw.sew.push(raw.internal.remove(i));
+        issues.add(
+            &name,
+            "8",
+            "path",
+            "Closed layer 8 outline follows the cut line; taken as the sew line",
         );
     }
     let (mut sews, left) = chain(std::mem::take(&mut raw.sew), tolerance);

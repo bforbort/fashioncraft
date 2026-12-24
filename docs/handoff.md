@@ -1,5 +1,12 @@
 # Repository handoff
 
+## Seamly2D DXF sew line on layer 8 (`cursor/dxf-layer8-sew-line-6604`) — 24 December 2026
+
+- **What changed:** DXF-AAMA import (`src/garment/dxf_aama/read.rs`) now treats a unique closed layer-8 ring as the sew line when layer 14 is empty and that ring follows the cut line as a seam-allowance offset. The panel outline is then the sew line, with the cut line as allowance, matching SVG nested sew/cut pairing. A closed pocket or dart on layer 8 stays internal. Two matching rings are left internal.
+- **Why:** the owner's `pattern_layout_01.dxf` is a Seamly2D export (`APPID` Seamly2D, `$INSUNITS` 4). Its millimetre coordinates already match the matching SVG. Import previously used the cut line as the piece, so edge lengths were the cut distances (about 292.5 / 8.7 / 247.0 / 209.7 mm) instead of the sew distances (about 276.4 / 235.1 / 190.5 mm).
+- **Tests:** `layer8_sew_line_keeps_svg_matching_distances` and `closed_layer8_pocket_is_not_taken_as_the_sew_line` in `tests/dxf_aama.rs`. Fixture `tests/fixtures/dxf-aama/handmade-layer8-sew.dxf` repeats the measured coordinates; the vendor file is not stored.
+- **Limits:** the offset check uses the 100 mm allowance cap, an 8× miter of the largest sew-to-cut gap, and a further bound of that gap plus a quarter of the cut diagonal, so a pocket inset from the outline is not taken as the sew line. A closed internal ring that happens to follow the whole cut line would still be taken as the sew line. Files that already have a layer-14 sew line are unchanged.
+
 ## v0.2.9 community fixes (`t3/v029-comunidad` from `89979c7`) — 18 December 2026
 
 No physics, solver or file-format change.
