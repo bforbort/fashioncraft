@@ -24,6 +24,11 @@ None of these files comes from a commercial application.
   the annotation layer 15: `Piece Name: Manga`, `Quantity: 1,1`, `Category: Forro` and a free
   note. It also holds a mirror (fold) line along its left boundary and a drill hole. The
   reader must name the piece from layer 15 and keep only the free note as an annotation.
+- `handmade-layer8-sew.dxf`: written by hand (2026-12-24) from millimetre coordinates measured
+  on the owner's Seamly2D layout export `pattern_layout_01.dxf`. The vendor file itself is not
+  stored. The cut line is on layer 1, the sew line on layer 8, and layer 14 is empty. The
+  reader must take that closed layer-8 ring as the sew line so the imported edge lengths match
+  the matching SVG.
 - `sample-tshirt-aama.dxf`, `sample-tshirt-astm.dxf`: the sample garment of
   `tests/dxf_aama.rs`, as FashionCraft writes it. It is a T-shirt front and back with a scooped
   neckline, shaped sides, allowances and slit/V notches, plus a bias-cut pocket. The test fails

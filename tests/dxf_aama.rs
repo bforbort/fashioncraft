@@ -420,6 +420,68 @@ fn reasons(file: &PatternFile) -> Vec<String> {
         .collect()
 }
 
+/// Seamly2D writes the sew line on layer 8 and leaves layer 14 empty. The cut line on
+/// layer 1 is the larger outline; treating it as the piece makes every edge longer than
+/// the matching SVG import, which pairs the nested sew and cut contours.
+#[test]
+fn layer8_sew_line_keeps_svg_matching_distances() {
+    let file = load("handmade-layer8-sew.dxf");
+    assert_eq!(file.units, Some(Units::Millimetres));
+    assert_eq!(file.pieces.len(), 1);
+    let piece = &file.pieces[0];
+    assert!(
+        piece.sew.is_some(),
+        "layer 8 sew line must become the outline"
+    );
+    assert!(
+        piece.internal.is_empty(),
+        "the sew line must not stay an internal line: {:?}",
+        piece.internal
+    );
+    assert!(
+        file.issues
+            .iter()
+            .any(|i| i.layer == "8" && i.reason.contains("taken as the sew line")),
+        "{:?}",
+        file.issues
+    );
+    let sew = &piece.sew.as_ref().unwrap().points;
+    assert_eq!(sew.len(), 3);
+    let dist = |i: usize| sew[i].distance(sew[(i + 1) % sew.len()]) * 1000.;
+    // Same millimetre distances as the matching Seamly2D SVG sew contour.
+    assert!((dist(0) - 276.438).abs() < 0.01, "{}", dist(0));
+    assert!((dist(1) - 235.146).abs() < 0.01, "{}", dist(1));
+    assert!((dist(2) - 190.466).abs() < 0.01, "{}", dist(2));
+    let converted = template::convert(piece).unwrap();
+    assert!((converted.size.x * 1000. - 190.466).abs() < 0.05);
+    assert!((converted.size.y * 1000. - 231.757).abs() < 0.05);
+    assert_eq!(converted.polygon.lines.len(), 0);
+    assert_eq!(converted.polygon.seam_allowances.len(), 3);
+    for &w in converted.polygon.seam_allowances.values() {
+        assert!((w - 0.00635).abs() < 0.0003, "allowance {w}");
+    }
+}
+
+/// A closed pocket placement on layer 8 is not a sew line: the cut corners stay far from it.
+#[test]
+fn closed_layer8_pocket_is_not_taken_as_the_sew_line() {
+    let text = "\
+0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nBLOCKS\n\
+0\nBLOCK\n8\n1\n2\nPiece\n70\n0\n10\n0\n20\n0\n\
+0\nLWPOLYLINE\n8\n1\n90\n4\n70\n1\n\
+10\n0\n20\n0\n10\n200\n20\n0\n10\n200\n20\n250\n10\n0\n20\n250\n\
+0\nLWPOLYLINE\n8\n8\n90\n4\n70\n1\n\
+10\n40\n20\n40\n10\n80\n20\n40\n10\n80\n20\n80\n10\n40\n20\n80\n\
+0\nENDBLK\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n1\n2\nPiece\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n";
+    let file = read(text, ReadOptions::default()).unwrap();
+    let piece = &file.pieces[0];
+    assert!(piece.sew.is_none());
+    assert_eq!(piece.internal.len(), 1);
+    assert!(piece.internal[0].closed);
+}
+
 /// Written by hand from the public descriptions, not by FashionCraft: an AAMA file in
 /// millimetres with an arc on the outline, notches as points and as a line, and entities
 /// FashionCraft does not take, which must be listed.

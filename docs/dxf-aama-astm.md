@@ -93,6 +93,13 @@ step.
   allowance. The allowance is measured per boundary: the median distance from the sew line's
   segments to the cut line, to 0.01 mm. Without a sew line, the cut line is the outline and
   there is no allowance.
+- Some exporters, including Seamly2D, write that sew line on layer 8 with the internal lines
+  and leave layer 14 empty. When layer 14 has no sew line and exactly one closed layer-8 ring
+  follows the cut line as a seam-allowance offset (every sew point within 100 mm of the cut,
+  and every cut point within the mitered allowance of the sew ring, and no farther than that
+  allowance plus a quarter of the cut diagonal), that ring is taken as the sew line and
+  noted. A closed pocket or dart on layer 8 stays an internal line, because the cut corners
+  do not follow it. Two such rings are left as internal lines.
 - Boundaries split at the turn points that lie on the sew line, and also at outline
   grade-rule points across all non-notch, non-internal, non-cutout outline layers (layer 14
   sew, legacy layer 5, point layers 2/3/13, and layer 1 whenever it sits on the sew line
@@ -356,3 +363,8 @@ read either. The rules come from these public descriptions:
   mentions them, and the `Units:` text wins when they disagree.
 - **Layer-19 text:** some commercial pattern-CAD exports put text on layer 19. It is a vendor habit
   that the sources do not confirm, so it is neither written nor treated specially.
+- **Sew line on layer 8:** AAMA puts the sew line on 14. Seamly2D layout DXF files observed
+  from the owner write the sew contour on 8 and omit 14. The reader accepts that ring only
+  when it is the unique closed layer-8 offset of the cut line, so ordinary internal lines stay
+  internal. The vendor file is not stored; `handmade-layer8-sew.dxf` repeats the measured
+  millimetre coordinates.
