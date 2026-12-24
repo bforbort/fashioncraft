@@ -269,7 +269,7 @@ fn arc_points(
     Ok(())
 }
 
-fn path_points(data: &str, m: DAffine2, tolerance: f64) -> Result<Vec<DVec2>, String> {
+fn path_points(data: &str, m: DAffine2, tolerance: f64) -> Result<Option<Vec<DVec2>>, String> {
     use svgtypes::PathSegment as S;
     let mut out = vec![];
     let mut current = DVec2::ZERO;
@@ -412,19 +412,33 @@ fn path_points(data: &str, m: DAffine2, tolerance: f64) -> Result<Vec<DVec2>, St
         cubic_control = next_cubic;
         quadratic_control = next_quadratic;
     }
-    if !closed {
-        return Err("Open SVG paths are not panel outlines".into());
+    let implicitly_closed = out.len() >= 4
+        && out
+            .first()
+            .zip(out.last())
+            .is_some_and(|(a, b)| a.distance(*b) <= 1e-6);
+    if !closed && !implicitly_closed {
+        return Ok(None);
     }
-    if out.first() == out.last() {
+    if out
+        .first()
+        .zip(out.last())
+        .is_some_and(|(a, b)| a.distance(*b) <= 1e-6)
+    {
         out.pop();
     }
     if !(3..=MAX_CONTOUR_POINTS).contains(&out.len()) {
         return Err("Invalid SVG contour point count".into());
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
-fn shape(tag: &str, a: &Attributes, m: DAffine2, tolerance: f64) -> Result<Vec<DVec2>, String> {
+fn shape(
+    tag: &str,
+    a: &Attributes,
+    m: DAffine2,
+    tolerance: f64,
+) -> Result<Option<Vec<DVec2>>, String> {
     let mut out = vec![];
     match tag {
         "path" => return path_points(a.get("d").ok_or("SVG path has no data")?, m, tolerance),
@@ -439,8 +453,13 @@ fn shape(tag: &str, a: &Attributes, m: DAffine2, tolerance: f64) -> Result<Vec<D
             for p in values.as_chunks::<2>().0 {
                 push_point(&mut out, m.transform_point2(DVec2::new(p[0], p[1])))?;
             }
-            if tag == "polyline" && out.first() != out.last() {
-                return Err("Open SVG polylines are not panel outlines".into());
+            if tag == "polyline"
+                && !out
+                    .first()
+                    .zip(out.last())
+                    .is_some_and(|(a, b)| a.distance(*b) <= 1e-6)
+            {
+                return Ok(None);
             }
         }
         "rect" => {
@@ -490,13 +509,17 @@ fn shape(tag: &str, a: &Attributes, m: DAffine2, tolerance: f64) -> Result<Vec<D
         }
         _ => return Err(format!("Unsupported SVG geometry: {tag}")),
     }
-    if out.first() == out.last() {
+    if out
+        .first()
+        .zip(out.last())
+        .is_some_and(|(a, b)| a.distance(*b) <= 1e-6)
+    {
         out.pop();
     }
     if !(3..=MAX_CONTOUR_POINTS).contains(&out.len()) {
         return Err("Invalid SVG contour point count".into());
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Strict geometry-only SVG subset. No external resource is resolved or executed.
@@ -516,6 +539,7 @@ pub fn read_svg(source: &str, options: Options) -> Result<Drawing, String> {
         tag: String,
         transform: DAffine2,
         hidden: bool,
+        name: Option<String>,
     }
     let mut reader = quick_xml::NsReader::from_str(source);
     reader.config_mut().expand_empty_elements = true;
@@ -555,6 +579,7 @@ pub fn read_svg(source: &str, options: Options) -> Result<Drawing, String> {
                     tag.as_str(),
                     "svg"
                         | "g"
+                        | "defs"
                         | "path"
                         | "polygon"
                         | "polyline"
@@ -594,6 +619,7 @@ pub fn read_svg(source: &str, options: Options) -> Result<Drawing, String> {
                             | "viewBox"
                             | "preserveAspectRatio"
                             | "version"
+                            | "baseProfile"
                             | "transform"
                             | "d"
                             | "points"
@@ -605,8 +631,22 @@ pub fn read_svg(source: &str, options: Options) -> Result<Drawing, String> {
                             | "cx"
                             | "cy"
                             | "fill"
+                            | "fill-opacity"
                             | "stroke"
                             | "stroke-width"
+                            | "stroke-linecap"
+                            | "stroke-linejoin"
+                            | "stroke-miterlimit"
+                            | "stroke-dasharray"
+                            | "stroke-dashoffset"
+                            | "stroke-opacity"
+                            | "opacity"
+                            | "vector-effect"
+                            | "font-family"
+                            | "font-size"
+                            | "font-style"
+                            | "font-weight"
+                            | "text-anchor"
                             | "fill-rule"
                             | "display"
                             | "style"
@@ -623,7 +663,25 @@ pub fn read_svg(source: &str, options: Options) -> Result<Drawing, String> {
                         let (key, value) = (key.trim(), value.trim());
                         if !matches!(
                             key,
-                            "fill" | "stroke" | "stroke-width" | "fill-rule" | "display"
+                            "fill"
+                                | "fill-opacity"
+                                | "stroke"
+                                | "stroke-width"
+                                | "stroke-linecap"
+                                | "stroke-linejoin"
+                                | "stroke-miterlimit"
+                                | "stroke-dasharray"
+                                | "stroke-dashoffset"
+                                | "stroke-opacity"
+                                | "opacity"
+                                | "vector-effect"
+                                | "font-family"
+                                | "font-size"
+                                | "font-style"
+                                | "font-weight"
+                                | "text-anchor"
+                                | "fill-rule"
+                                | "display"
                         ) || value.contains("url(")
                             || value.contains('!')
                         {
@@ -659,30 +717,38 @@ pub fn read_svg(source: &str, options: Options) -> Result<Drawing, String> {
                 let transform = checked_affine(
                     parent * affine(a.get("transform").map(String::as_str).unwrap_or(""))?,
                 )?;
-                if !matches!(tag.as_str(), "svg" | "g" | "title" | "desc") {
+                let frame_name = a
+                    .get("data-name")
+                    .or_else(|| a.get("id"))
+                    .cloned()
+                    .or_else(|| stack.last().and_then(|f| f.name.clone()));
+                if !matches!(tag.as_str(), "svg" | "g" | "defs" | "title" | "desc") {
                     if hidden {
                         drawing.losses.push(format!("Hidden {tag} excluded"));
-                    } else {
-                        let points = shape(&tag, &a, transform, options.chord_error_m)?;
+                    } else if let Some(points) = shape(&tag, &a, transform, options.chord_error_m)?
+                    {
                         total_points += points.len();
                         if drawing.outlines.len() == MAX_PIECES || total_points > 100_000 {
                             return Err("SVG drawing output budget exceeded".into());
                         }
-                        let name = a
-                            .get("data-name")
-                            .or_else(|| a.get("id"))
-                            .cloned()
+                        let name = frame_name
+                            .clone()
                             .unwrap_or_else(|| format!("SVG {}", drawing.outlines.len() + 1));
                         if name.len() > 256 {
                             return Err("SVG outline name exceeds 256 bytes".into());
                         }
                         drawing.outlines.push(Outline { name, points });
+                    } else {
+                        drawing
+                            .losses
+                            .push(format!("Open {tag} excluded (not a closed outline)"));
                     }
                 }
                 stack.push(Frame {
                     tag,
                     transform,
                     hidden,
+                    name: frame_name,
                 });
             }
             Event::End(_) => {
@@ -739,6 +805,123 @@ fn edge_intersection(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     cross(a, b, c) * cross(a, b, d) <= eps * eps && cross(c, d, a) * cross(c, d, b) <= eps * eps
 }
 
+/// How selected strictly-nested SVG outline pairs are handled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Nesting {
+    /// Reject any nested or overlapping selected outlines.
+    #[default]
+    Reject,
+    /// Pair each direct 1:1 `(inner, outer)` nested pair as one panel whose sew outline is
+    /// `inner` and whose per-edge seam allowances are measured out to `outer`.
+    SewAndCut,
+}
+
+fn ray_hit(from: DVec2, direction: DVec2, ring: &[DVec2]) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        let e = b - a;
+        let det = direction.perp_dot(e);
+        if det.abs() < 1e-15 {
+            continue;
+        }
+        let t = (a - from).perp_dot(e) / det;
+        let u = (a - from).perp_dot(direction) / det;
+        if t >= -1e-9 && (-1e-9..=1. + 1e-9).contains(&u) {
+            best = Some(best.map_or(t.max(0.), |b: f64| b.min(t.max(0.))));
+        }
+    }
+    best
+}
+
+fn contours_intersect(a: &[DVec2], b: &[DVec2], comparisons: &mut usize) -> Result<bool, String> {
+    for j in 0..a.len() {
+        for k in 0..b.len() {
+            *comparisons += 1;
+            if *comparisons > MAX_COMPARISONS {
+                return Err("SVG contour comparison budget exceeded; select fewer outlines".into());
+            }
+            if edge_intersection(a[j], a[(j + 1) % a.len()], b[k], b[(k + 1) % b.len()]) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Direct 1:1 strictly nested `(inner, outer)` outline pairs (e.g., a sew line nested inside its
+/// cut line). An outer contour enclosing multiple inner contours (such as a page border) is not
+/// paired.
+pub fn nested_pairs(outlines: &[Outline]) -> Vec<(usize, usize)> {
+    let n = outlines.len();
+    let areas: Vec<f64> = outlines
+        .iter()
+        .map(|o| domain::area(&o.points).abs())
+        .collect();
+    let bounds: Vec<(DVec2, DVec2)> = outlines
+        .iter()
+        .map(|o| {
+            o.points.iter().copied().fold(
+                (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+                |(lo, hi), p| (lo.min(p), hi.max(p)),
+            )
+        })
+        .collect();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut comparisons = 0usize;
+    for i in 0..n {
+        if outlines[i].points.len() < 3 {
+            continue;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for j in 0..n {
+            if i == j || outlines[j].points.len() < 3 || areas[j] <= areas[i] {
+                continue;
+            }
+            if bounds[i].0.x < bounds[j].0.x
+                || bounds[i].0.y < bounds[j].0.y
+                || bounds[i].1.x > bounds[j].1.x
+                || bounds[i].1.y > bounds[j].1.y
+            {
+                continue;
+            }
+            if !outlines[i]
+                .points
+                .iter()
+                .all(|&p| domain::inside(p, &outlines[j].points))
+            {
+                continue;
+            }
+            if contours_intersect(&outlines[i].points, &outlines[j].points, &mut comparisons)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, a)| areas[j] < a) {
+                best = Some((j, areas[j]));
+            }
+        }
+        parent[i] = best.map(|(j, _)| j);
+    }
+    let mut children_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, p) in parent.iter().enumerate() {
+        if let Some(outer) = *p {
+            children_of.entry(outer).or_default().push(i);
+        }
+    }
+    let mut pairs = vec![];
+    for (outer, children) in children_of {
+        if children.len() == 1 && parent[outer].is_none() {
+            let inner = children[0];
+            if !parent.contains(&Some(inner)) {
+                pairs.push((inner, outer));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
 /// Append reviewed contours as separated, unsewn panels. Source coordinates are
 /// already physical metres; SVG +Y is not flipped as it would be for CAD DXF.
 /// No live document/history is changed. The caller installs this fully compiled
@@ -751,6 +934,27 @@ pub fn prepare(
     fabric: &str,
     meshing: MeshingSettings,
     origin: DVec3,
+) -> Result<Edit, String> {
+    prepare_with_nesting(
+        source,
+        drawing,
+        selected,
+        fabric,
+        meshing,
+        origin,
+        Nesting::Reject,
+    )
+}
+
+/// Like [`prepare`], with an explicit policy for direct 1:1 nested `(sew, cut)` outline pairs.
+pub fn prepare_with_nesting(
+    source: &GarmentTemplate,
+    drawing: &Drawing,
+    selected: &[usize],
+    fabric: &str,
+    meshing: MeshingSettings,
+    origin: DVec3,
+    nesting: Nesting,
 ) -> Result<Edit, String> {
     meshing.validate()?;
     if !origin.is_finite() {
@@ -768,7 +972,7 @@ pub fn prepare(
         return Err("Choose an existing fabric".into());
     }
     let mut seen = BTreeSet::new();
-    let mut contours = Vec::with_capacity(selected.len());
+    let mut contours: Vec<(usize, &Outline)> = Vec::with_capacity(selected.len());
     for &index in selected {
         if !seen.insert(index) {
             return Err("An SVG outline was selected twice".into());
@@ -785,33 +989,34 @@ pub fn prepare(
         {
             return Err("SVG contour needs 3..4096 finite points within 1000 metres".into());
         }
-        contours.push(outline);
+        contours.push((index, outline));
     }
-    // Separate selected paths may be hole/cut/sew alternatives. Do not guess.
+    // Map direct 1:1 nested `(inner, outer)` pairs when opted into sew+cut pairing.
+    let mut cut_for_sew: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut paired_cuts: BTreeSet<usize> = BTreeSet::new();
+    if nesting == Nesting::SewAndCut {
+        for (inner, outer) in nested_pairs(&drawing.outlines) {
+            if seen.contains(&inner) && seen.contains(&outer) {
+                cut_for_sew.insert(inner, outer);
+                paired_cuts.insert(outer);
+            }
+        }
+    }
+    // Separate selected paths may be hole/cut/sew alternatives. Do not guess unless paired above.
     // Closed polygon validity (including self-intersection) is checked by compile.
     let mut comparisons = 0;
-    for (i, a) in contours.iter().enumerate() {
-        for b in contours.iter().skip(i + 1) {
-            if domain::inside(a.points[0], &b.points) || domain::inside(b.points[0], &a.points) {
+    for (i, &(idx_a, a)) in contours.iter().enumerate() {
+        for &(idx_b, b) in contours.iter().skip(i + 1) {
+            let is_paired =
+                cut_for_sew.get(&idx_a) == Some(&idx_b) || cut_for_sew.get(&idx_b) == Some(&idx_a);
+            if !is_paired
+                && (domain::inside(a.points[0], &b.points)
+                    || domain::inside(b.points[0], &a.points))
+            {
                 return Err("Selected SVG outlines are nested or overlapping".into());
             }
-            for j in 0..a.points.len() {
-                for k in 0..b.points.len() {
-                    comparisons += 1;
-                    if comparisons > MAX_COMPARISONS {
-                        return Err(
-                            "SVG contour comparison budget exceeded; select fewer outlines".into(),
-                        );
-                    }
-                    if edge_intersection(
-                        a.points[j],
-                        a.points[(j + 1) % a.points.len()],
-                        b.points[k],
-                        b.points[(k + 1) % b.points.len()],
-                    ) {
-                        return Err("Selected SVG outlines touch or overlap".into());
-                    }
-                }
+            if contours_intersect(&a.points, &b.points, &mut comparisons)? {
+                return Err("Selected SVG outlines touch or overlap".into());
             }
         }
     }
@@ -825,7 +1030,10 @@ pub fn prepare(
         + 0.15;
     let mut offset = 0.;
     let mut selected_id = None;
-    for outline in contours {
+    for (idx, outline) in contours {
+        if paired_cuts.contains(&idx) {
+            continue;
+        }
         let lo = outline
             .points
             .iter()
@@ -841,6 +1049,28 @@ pub fn prepare(
         if domain::area(&points) < 0. {
             points.reverse();
         }
+        let edges: Vec<String> = (0..points.len())
+            .map(|i| format!("edge_{}", i + 1))
+            .collect();
+        let mut seam_allowances = BTreeMap::new();
+        if let Some(&cut_idx) = cut_for_sew.get(&idx) {
+            let cut_shifted: Vec<DVec2> = drawing.outlines[cut_idx]
+                .points
+                .iter()
+                .map(|p| *p - lo)
+                .collect();
+            for i in 0..points.len() {
+                let (a, b) = (points[i], points[(i + 1) % points.len()]);
+                let d = (b - a).normalize_or_zero();
+                let outward = DVec2::new(d.y, -d.x);
+                if let Some(dist) = ray_hit((a + b) * 0.5, outward, &cut_shifted) {
+                    let width = (dist * 1e5).round() / 1e5;
+                    if (0.00001..=super::markings::MAX_ALLOWANCE_M).contains(&width) {
+                        seam_allowances.insert(edges[i].clone(), width);
+                    }
+                }
+            }
+        }
         let mut serial = 1;
         let id = loop {
             let id = format!("svg_{serial}");
@@ -849,10 +1079,8 @@ pub fn prepare(
             }
             serial += 1;
         };
-        let polygon = PolygonPattern {
-            edges: (0..points.len())
-                .map(|i| format!("edge_{}", i + 1))
-                .collect(),
+        let mut polygon = PolygonPattern {
+            edges,
             points,
             subdivisions: 0,
             meshing: Some(meshing.clone()),
@@ -860,10 +1088,13 @@ pub fn prepare(
             holes: vec![],
             lines: vec![],
             target_lengths: BTreeMap::new(),
-            seam_allowances: BTreeMap::new(),
+            seam_allowances,
             notches: BTreeMap::new(),
             corner_treatments: Default::default(),
         };
+        if !polygon.seam_allowances.is_empty() && polygon.cutting_contour().is_err() {
+            polygon.seam_allowances.clear();
+        }
         template.panels.push(Panel {
             id: id.clone(),
             name: format!("{} · {}", outline.name, id),

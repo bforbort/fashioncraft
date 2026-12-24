@@ -40,6 +40,8 @@ pub(super) struct ImportUi {
     pub open: bool,
     source: Option<Source>,
     drawing: Option<Drawing>,
+    nested_pairs: Vec<(usize, usize)>,
+    pair_nested: bool,
     selected: BTreeSet<usize>,
     tolerance_mm: String,
     reviewed: Option<String>,
@@ -54,6 +56,8 @@ impl Default for ImportUi {
             open: false,
             source: None,
             drawing: None,
+            nested_pairs: vec![],
+            pair_nested: true,
             selected: BTreeSet::new(),
             tolerance_mm: "0.1".into(),
             reviewed: None,
@@ -131,6 +135,7 @@ impl ImportUi {
     }
     fn invalidate(&mut self) {
         self.drawing = None;
+        self.nested_pairs.clear();
         self.reviewed = None;
         self.selected.clear();
         self.acknowledged = false;
@@ -158,6 +163,7 @@ impl ImportUi {
         })();
         match result {
             Ok(d) => {
+                self.nested_pairs = svg_import::nested_pairs(&d.outlines);
                 self.drawing = Some(d);
                 self.reviewed = Some(self.tolerance_mm.clone());
                 self.error = None;
@@ -172,16 +178,23 @@ impl ImportUi {
         if !self.current() || !self.acknowledged {
             return Err("Review the current outlines and losses before importing".into());
         }
-        svg_import::prepare(
+        let selected: Vec<usize> = self.selected.iter().copied().collect();
+        let nesting = if self.pair_nested {
+            svg_import::Nesting::SewAndCut
+        } else {
+            svg_import::Nesting::Reject
+        };
+        svg_import::prepare_with_nesting(
             template,
             self.drawing.as_ref().ok_or("No reviewed SVG")?,
-            &self.selected.iter().copied().collect::<Vec<_>>(),
+            &selected,
             &self.fabric,
             MeshingSettings {
                 target_edge_m: metres(&self.mesh_mm)?,
                 ..Default::default()
             },
             origin,
+            nesting,
         )
     }
     pub fn show(&mut self, ctx: &egui::Context, template: &GarmentTemplate) -> Option<Action> {
@@ -225,13 +238,35 @@ impl ImportUi {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     for i in rows {
                         let p = &d.outlines[i]; let (lo,hi) = bounds(p.points.iter().copied()); let size = (hi-lo)*1000.;
-                        let text = format!("{} · {} · {:.2} × {:.2} mm", i+1, p.name, size.x,size.y);
+                        let role = self
+                            .nested_pairs
+                            .iter()
+                            .find_map(|&(inner, outer)| {
+                                if inner == i {
+                                    Some(format!(" · sew line of #{}", outer + 1))
+                                } else if outer == i {
+                                    Some(format!(" · cut line of #{}", inner + 1))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        let text = format!("{} · {} · {:.2} × {:.2} mm{role}", i+1, p.name, size.x,size.y);
                         let mut selected = self.selected.contains(&i);
                         let r = ui.push_id(i, |ui| ui.checkbox(&mut selected, &text)).inner.on_hover_text(text);
                         named(ui,&r,&format!("svg.outline.{i}"));
-                        if r.changed() { if selected { self.selected.insert(i); } else { self.selected.remove(&i); } self.acknowledged = false; }
+                        if r.changed() { if selected { self.selected.insert(i); } else { self.selected.remove(&i); } }
                     }
                 });
+                if !self.nested_pairs.is_empty() {
+                    let r = ui.checkbox(
+                        &mut self.pair_nested,
+                        crate::fitting_editor::i18n::tr_ui(
+                            "Pair nested outlines as sew line + seam allowance",
+                        ),
+                    );
+                    named(ui, &r, "svg.pair_nested");
+                }
                 ui.label(crate::fitting_editor::i18n::tr_ui("Conversion losses"));
                 for loss in &d.losses { ui.label(loss); }
             }
@@ -242,8 +277,20 @@ impl ImportUi {
             ui.small(crate::fitting_editor::i18n::tr_ui(
                 "New pieces are arranged to the right of the avatar and cloth. Existing panels keep their drape; caches rebuild. No seams are inferred.",
             ));
-            let r=ui.checkbox(&mut self.acknowledged,crate::fitting_editor::i18n::tr_ui("Accept these losses and import only the selected outlines")); named(ui,&r,"svg.acknowledge");
         });
+        ui.separator();
+        let mesh_ok = metres(&self.mesh_mm).is_ok_and(|n| (0.003..=0.5).contains(&n));
+        let fabric_ok = template.fabrics.iter().any(|f| f.id == self.fabric);
+        let ack_text = crate::fitting_editor::i18n::tr_ui(
+            "Accept these losses and import only the selected outlines",
+        );
+        let ack_label = if self.current() && !self.selected.is_empty() && !self.acknowledged {
+            egui::RichText::new(ack_text).color(egui::Color32::YELLOW)
+        } else {
+            egui::RichText::new(ack_text)
+        };
+        let r = ui.checkbox(&mut self.acknowledged, ack_label);
+        named(ui, &r, "svg.acknowledge");
         ui.separator();
         ui.horizontal(|ui| {
             if button(
@@ -254,19 +301,70 @@ impl ImportUi {
             ) {
                 action = Some(Action::Cancel);
             }
-            let mesh_ok = metres(&self.mesh_mm).is_ok_and(|n| (0.003..=0.5).contains(&n));
-            let fabric_ok = template.fabrics.iter().any(|f| f.id == self.fabric);
-            if button(
-                ui,
-                "svg.confirm",
-                &crate::fitting_editor::i18n::trf!("Add {} panel(s)", self.selected.len()),
-                self.current()
-                    && self.acknowledged
-                    && !self.selected.is_empty()
-                    && mesh_ok
-                    && fabric_ok,
-            ) {
+            let confirm_enabled = self.current()
+                && self.acknowledged
+                && !self.selected.is_empty()
+                && mesh_ok
+                && fabric_ok;
+            let disabled_reason = if self.source.is_none() {
+                Some(crate::fitting_editor::i18n::tr_ui(
+                    "Choose an SVG file first",
+                ))
+            } else if !self.current() {
+                Some(crate::fitting_editor::i18n::tr_ui(
+                    "Update preview and review the outlines again",
+                ))
+            } else if self.selected.is_empty() {
+                Some(crate::fitting_editor::i18n::tr_ui(
+                    "Select at least one outline above",
+                ))
+            } else if !mesh_ok {
+                Some(crate::fitting_editor::i18n::tr_ui(
+                    "Mesh spacing (mm, 3–500)",
+                ))
+            } else if !fabric_ok {
+                Some(crate::fitting_editor::i18n::tr_ui("Choose fabric"))
+            } else if !self.acknowledged {
+                Some(crate::fitting_editor::i18n::tr_ui(
+                    "Check \"Accept these losses…\" above to enable",
+                ))
+            } else {
+                None
+            };
+            let paired_selected = if self.pair_nested {
+                self.nested_pairs
+                    .iter()
+                    .filter(|&&(inner, outer)| {
+                        self.selected.contains(&inner) && self.selected.contains(&outer)
+                    })
+                    .count()
+            } else {
+                0
+            };
+            let panel_count = self.selected.len().saturating_sub(paired_selected);
+            let r = ui
+                .push_id("svg.confirm", |ui| {
+                    let mut r = ui.add_enabled(
+                        confirm_enabled,
+                        egui::Button::new(crate::fitting_editor::i18n::trf!(
+                            "Add {} panel(s)",
+                            panel_count
+                        )),
+                    );
+                    if let Some(reason) = disabled_reason {
+                        r = r.on_disabled_hover_text(reason);
+                    }
+                    r
+                })
+                .inner;
+            named(ui, &r, "svg.confirm");
+            if r.clicked() {
                 action = Some(Action::Confirm);
+            }
+            if let Some(reason) = disabled_reason
+                && self.current()
+            {
+                ui.small(reason);
             }
         });
         action

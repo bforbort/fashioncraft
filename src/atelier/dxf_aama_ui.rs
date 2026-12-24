@@ -363,8 +363,31 @@ impl ImportUi {
         self.reviewed.as_deref() == Some(self.scale_mm.as_str())
     }
 
+    fn has_omissions(&self) -> bool {
+        let Some(file) = &self.file else {
+            return false;
+        };
+        !file.issues.is_empty()
+            || self.reviews.iter().any(Result::is_err)
+            || self.selected.iter().any(|&i| {
+                self.reviews
+                    .get(i)
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|c| !c.notes.is_empty())
+            })
+            || match &self.rules {
+                Some((_, Err(_))) => true,
+                Some((_, Ok(table))) => !table.notes.is_empty(),
+                None => file.pieces.iter().any(|p| !p.grade_points.is_empty()),
+            }
+    }
+
+    fn needs_acknowledgement(&self) -> bool {
+        self.has_omissions()
+    }
+
     pub fn prepare(&self, template: &GarmentTemplate, origin: glam::DVec3) -> Result<Edit, String> {
-        if !self.current() || !self.acknowledged {
+        if !self.current() || (self.needs_acknowledgement() && !self.acknowledged) {
             return Err("Review the pieces and what is not imported first".into());
         }
         let file = self.file.as_ref().ok_or("No reviewed file")?;
@@ -644,24 +667,59 @@ impl ImportUi {
                         }
                     });
                 ui.small(tr("The sew line becomes the piece; the cut line becomes its seam allowance. Pieces arrive unsewn, to the right of the avatar."));
-                let r = ui.checkbox(
-                    &mut self.acknowledged,
-                    tr("Import the selected pieces; what is listed above stays out"),
-                );
-                named(ui, &r, "aama.acknowledge");
             });
+        let needs_ack = self.needs_acknowledgement();
+        if needs_ack {
+            ui.separator();
+            let r = ui.checkbox(
+                &mut self.acknowledged,
+                tr("Import the selected pieces; what is listed above stays out"),
+            );
+            named(ui, &r, "aama.acknowledge");
+        }
         ui.separator();
         ui.horizontal(|ui| {
             if button(ui, "aama.cancel", tr("Cancel"), true) {
                 action = Some(Action::Cancel);
             }
             let mesh_ok = millimetres(&self.mesh_mm).is_ok_and(|n| (0.003..=0.5).contains(&n));
-            if button(
-                ui,
-                "aama.confirm",
-                &format!("{} ({})", tr("Add pieces"), self.selected.len()),
-                self.current() && self.acknowledged && !self.selected.is_empty() && mesh_ok,
-            ) {
+            let confirm_enabled = self.current()
+                && (!needs_ack || self.acknowledged)
+                && !self.selected.is_empty()
+                && mesh_ok;
+            let disabled_reason = if self.file.is_none() {
+                Some(tr("Choose a DXF file first"))
+            } else if !self.current() {
+                Some(tr("Scale changed — update and review again"))
+            } else if self.selected.is_empty() {
+                Some(tr("Select at least one piece to import"))
+            } else if !mesh_ok {
+                Some(tr("Mesh spacing (mm, 3–500)"))
+            } else if needs_ack && !self.acknowledged {
+                Some(tr(
+                    "Import the selected pieces; what is listed above stays out",
+                ))
+            } else {
+                None
+            };
+            let r = ui
+                .push_id("aama.confirm", |ui| {
+                    let mut r = ui.add_enabled(
+                        confirm_enabled,
+                        egui::Button::new(format!(
+                            "{} ({})",
+                            tr("Add pieces"),
+                            self.selected.len()
+                        )),
+                    );
+                    if let Some(reason) = disabled_reason {
+                        r = r.on_disabled_hover_text(reason);
+                    }
+                    r
+                })
+                .inner;
+            named(ui, &r, "aama.confirm");
+            if r.clicked() {
                 action = Some(Action::Confirm);
             }
         });
@@ -894,7 +952,7 @@ mod tests {
             h.frame(&mut c, &mut draw);
         }
         assert!(matches!(c.import.rules, Some((_, Ok(_)))));
-        h.click("aama.acknowledge", &mut c, &mut draw).unwrap();
+        // Clean round-trip with no omissions: confirm is enabled immediately.
         h.click("aama.confirm", &mut c, &mut draw).unwrap();
         let edit = c.prepared.expect("prepared");
         let grading = edit.template.grading.as_ref().expect("graded");
@@ -927,7 +985,9 @@ mod tests {
             h.frame(&mut c, &mut draw);
         }
         h.click("aama.rules", &mut c, &mut draw).unwrap();
-        h.click("aama.acknowledge", &mut c, &mut draw).unwrap();
+        if c.import.needs_acknowledgement() {
+            h.click("aama.acknowledge", &mut c, &mut draw).unwrap();
+        }
         h.click("aama.confirm", &mut c, &mut draw).unwrap();
         assert!(c.prepared.expect("prepared").template.grading.is_none());
     }

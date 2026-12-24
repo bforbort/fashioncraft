@@ -132,6 +132,86 @@ fn hidden_shapes_and_names_are_explicit() {
 }
 
 #[test]
+fn qt_seamly_svg_metadata_empty_defs_implicitly_closed_and_open_paths() {
+    let source = r##"<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<svg baseProfile="tiny" height="246.327mm" version="1.2" viewBox="0 0 4224 931" width="1117.6mm" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+ <defs/>
+ <g fill="none" fill-rule="evenodd" id="PatternPiece" stroke="black" stroke-linecap="square" stroke-linejoin="bevel" stroke-width="1">
+  <g fill="none" font-family="Arial" font-size="10.6667" font-style="normal" font-weight="400" stroke="#000000" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="1" stroke-width="4.53543" transform="matrix(1,0,0,1,0,0)">
+   <path d="M2909.07,24 L2339.54,899.933 L2189.2,24 L2909.07,24" fill-rule="evenodd" vector-effect="none"/>
+  </g>
+  <g fill="#000000" fill-opacity="1" stroke="#000000" stroke-opacity="1" stroke-width="1">
+   <path d="M2314.13,329.298 L2362.06,331.942 L2349.15,362.13 L2314.13,329.298 L2490.66,404.805" vector-effect="none"/>
+  </g>
+ </g>
+</svg>"##;
+    let d = svg_import::read_svg(source, svg_import::Options::default()).unwrap();
+    assert_eq!(d.outlines.len(), 1);
+    assert_eq!(d.outlines[0].points.len(), 3);
+    assert!(d.losses.iter().any(|s| s.contains("Open path excluded")));
+    // Non-empty <defs> remains rejected.
+    assert!(
+        svg(
+            "<defs><rect width='10' height='10'/></defs><rect width='10' height='10'/>",
+            "width='100mm' height='100mm' viewBox='0 0 100 100'"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn nested_svg_sew_and_cut_outlines_pair_into_one_panel_with_seam_allowance() {
+    let source = r##"<?xml version='1.0' encoding='UTF-8' standalone='no'?>
+<svg baseProfile="tiny" height="246.327mm" version="1.2" viewBox="0 0 4224 931" width="1117.6mm" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+ <defs/>
+ <g fill="none" fill-rule="evenodd" id="PatternPiece" stroke="black" stroke-width="1">
+  <g fill="none" stroke="#000000" transform="matrix(1,0,0,1,0,0)">
+   <path d="M2909.07,24 L2339.54,899.933 L2189.2,24 L2909.07,24"/>
+  </g>
+  <g fill="none" stroke="#000000" transform="matrix(1,0,0,1,0,0)">
+   <path d="M2953.3,2.84217e-13 L2350.73,926.744 L2318.66,920.133 L2160.73,2.84217e-13 L2953.3,2.84217e-13"/>
+  </g>
+ </g>
+</svg>"##;
+    let d = svg_import::read_svg(source, svg_import::Options::default()).unwrap();
+    assert_eq!(d.outlines.len(), 2);
+    assert_eq!(d.outlines[0].name, "PatternPiece");
+    assert_eq!(svg_import::nested_pairs(&d.outlines), vec![(0, 1)]);
+    let t = template();
+    // Default strict prepare still rejects nested outlines.
+    assert!(
+        svg_import::prepare(
+            &t,
+            &d,
+            &[0, 1],
+            &t.fabrics[0].id,
+            MeshingSettings::default(),
+            DVec3::new(2., 1.5, 0.5),
+        )
+        .is_err()
+    );
+    // SewAndCut pairing merges the nested pair into 1 panel with ~6.35 mm seam allowance.
+    let edit = svg_import::prepare_with_nesting(
+        &t,
+        &d,
+        &[0, 1],
+        &t.fabrics[0].id,
+        MeshingSettings::default(),
+        DVec3::new(2., 1.5, 0.5),
+        svg_import::Nesting::SewAndCut,
+    )
+    .unwrap();
+    assert_eq!(edit.template.panels.len(), t.panels.len() + 1);
+    let panel = edit.template.panels.last().unwrap();
+    assert!(panel.name.starts_with("PatternPiece"));
+    let poly = panel.polygon.as_ref().unwrap();
+    assert_eq!(poly.seam_allowances.len(), 3);
+    for &w in poly.seam_allowances.values() {
+        assert!((w - 0.00635).abs() < 0.0002, "expected ~6.35 mm, got {w}");
+    }
+}
+
+#[test]
 fn transformed_ellipses_and_beziers_meet_physical_error_budget() {
     let root = "width='100mm' height='100mm' viewBox='0 0 100 100'";
     let d = svg("<g transform='translate(80 10) scale(-2 0.5)'><circle cx='20' cy='20' r='10'/><path d='M0 0 C0 40 40 40 40 0 L40 50 L0 50 Z'/></g>", root).unwrap();
