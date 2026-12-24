@@ -26,6 +26,15 @@ impl Atelier {
         } else {
             9.
         };
+        if response.clicked()
+            && self.try_pick_mn_contour_point(
+                self.sewing_contour_point_3d(rect, pointer),
+                pointer,
+                response.ctx.input(|i| i.modifiers.shift),
+            )
+        {
+            return;
+        }
         for panel in &self.scene.garment.panels {
             if !self.panel_shown_3d(&panel.id) {
                 continue;

@@ -168,6 +168,18 @@ pub(super) struct SewingDraft {
     pub editing: Option<String>,
     pub partial: bool,
     pub start: Option<(BoundaryRef, f64)>,
+    /// First contour corner of an M:N point-range selection.
+    pub chain_point: Option<ChainContourPoint>,
+}
+
+/// A named contour corner used by M:N sewing: click one, then Shift+click
+/// another on the same outline or hole to add every segment between them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChainContourPoint {
+    pub panel: String,
+    /// `None` is the outer outline; `Some(i)` is hole `i`.
+    pub hole: Option<usize>,
+    pub index: usize,
 }
 impl SewingDraft {
     fn from_spec(seam: &fashioncraft::garment::seam::SeamSpec) -> Self {
@@ -451,6 +463,10 @@ impl Atelier {
                             ui.selectable_value(&mut self.authoring.sewing.active, 0, i18n::tr(ui_lang, "Add to A"));
                             ui.selectable_value(&mut self.authoring.sewing.active, 1, i18n::tr(ui_lang, "Add to B"));
                         });
+                        ui.small(i18n::tr(
+                            ui_lang,
+                            "Click a point, then Shift+click another point to add the segments between them.",
+                        ));
                     }
                     if ui.small_button(i18n::tr(ui_lang, "Cancel · Esc")).clicked() {
                         self.authoring.ends.clear();
@@ -934,6 +950,54 @@ impl Atelier {
                 self.authoring.ends = sides.into_iter().flatten().collect();
             }
         }
+        if let Some(point) = self.authoring.sewing.chain_point.clone()
+            && self.authoring.tool == Tool::Sew
+            && self.authoring.sewing.chain_mode
+            && let Some(screen) = self.chain_contour_point_screen(&point, rect, in_3d)
+        {
+            painter.circle_stroke(
+                screen,
+                7.,
+                egui::Stroke::new(2.2, Color32::from_rgb(255, 196, 72)),
+            );
+        }
+    }
+    fn chain_contour_point_screen(
+        &self,
+        point: &ChainContourPoint,
+        rect: egui::Rect,
+        in_3d: bool,
+    ) -> Option<egui::Pos2> {
+        let i = self
+            .project
+            .template
+            .panels
+            .iter()
+            .position(|p| p.id == point.panel)?;
+        let (points, names) = contour_ring(&self.project.template, point)?;
+        let material = *points.get(point.index)?;
+        if in_3d {
+            if !self.panel_shown_3d(&point.panel) {
+                return None;
+            }
+            let compiled = self
+                .scene
+                .garment
+                .panels
+                .iter()
+                .find(|p| p.id == point.panel)?;
+            let ids = compiled.boundaries.get(names.get(point.index)?)?;
+            let world = self.scene.state.x[*ids.first()?];
+            let matrix = self.camera.matrix(rect.width() / rect.height());
+            super::gizmo::project_matrix(matrix, rect, world)
+        } else {
+            let origin = self.board_origin(i);
+            let angle = self.board_angle(i);
+            Some(self.authoring.board.screen(
+                rect,
+                origin + fashioncraft::authoring::rotate_2d(material, angle),
+            ))
+        }
     }
     pub(super) fn sewing_sides(&self) -> [Vec<BoundaryRef>; 2] {
         sewing_sides_in(&self.authoring)
@@ -972,6 +1036,176 @@ impl Atelier {
         if cancel_preview {
             self.cancel_preview();
         }
+    }
+    pub(super) fn pick_chain_contour_point(
+        &mut self,
+        point: ChainContourPoint,
+        pointer: egui::Pos2,
+        shift_held: bool,
+    ) {
+        pick_chain_contour_point_in(
+            &self.project.template,
+            &mut self.authoring,
+            &mut self.status,
+            self.prefs.language,
+            point,
+            pointer,
+            shift_held,
+        );
+    }
+    /// Closest outer or hole corner within the board point-snap radius.
+    pub(super) fn sewing_contour_point_2d(
+        &self,
+        rect: egui::Rect,
+        pos: egui::Pos2,
+    ) -> Option<ChainContourPoint> {
+        let mut best = super::board::SNAP_POINT_PX;
+        let mut found = None;
+        for i in (0..self.project.template.panels.len()).rev() {
+            let panel = &self.project.template.panels[i];
+            if self.board_locked(&panel.id) {
+                continue;
+            }
+            let Some(poly) = panel.polygon.as_ref() else {
+                continue;
+            };
+            let origin = self.board_origin(i);
+            let angle = self.board_angle(i);
+            let screen = |uv: glam::DVec2| {
+                self.authoring
+                    .board
+                    .screen(rect, origin + fashioncraft::authoring::rotate_2d(uv, angle))
+            };
+            for (k, uv) in poly.points.iter().enumerate() {
+                let d = screen(*uv).distance(pos);
+                if d < best {
+                    best = d;
+                    found = Some(ChainContourPoint {
+                        panel: panel.id.clone(),
+                        hole: None,
+                        index: k,
+                    });
+                }
+            }
+            for (h, hole) in poly.holes.iter().enumerate() {
+                for (k, uv) in hole.points.iter().enumerate() {
+                    let d = screen(*uv).distance(pos);
+                    if d < best {
+                        best = d;
+                        found = Some(ChainContourPoint {
+                            panel: panel.id.clone(),
+                            hole: Some(h),
+                            index: k,
+                        });
+                    }
+                }
+            }
+        }
+        found
+    }
+    /// Closest visible outer or hole corner in the 3D view.
+    pub(super) fn sewing_contour_point_3d(
+        &self,
+        rect: egui::Rect,
+        pointer: egui::Pos2,
+    ) -> Option<ChainContourPoint> {
+        let matrix = self.camera.matrix(rect.width() / rect.height());
+        let project = |p| super::gizmo::project_matrix(matrix, rect, p);
+        let mut best = super::board::SNAP_POINT_PX;
+        let mut found = None;
+        for panel in &self.project.template.panels {
+            if !self.panel_shown_3d(&panel.id) {
+                continue;
+            }
+            let Some(poly) = panel.polygon.as_ref() else {
+                continue;
+            };
+            let Some(compiled) = self.scene.garment.panels.iter().find(|p| p.id == panel.id) else {
+                continue;
+            };
+            let mut consider = |hole: Option<usize>, index: usize, edge: &str| {
+                let Some(ids) = compiled.boundaries.get(edge) else {
+                    return;
+                };
+                let Some(&vertex) = ids.first() else {
+                    return;
+                };
+                let world = self.scene.state.x[vertex];
+                let Some(screen) = project(world) else {
+                    return;
+                };
+                let distance = screen.distance(pointer);
+                if distance >= best {
+                    return;
+                }
+                let (origin, dir) = self.camera.ray(screen, rect);
+                let depth = world.distance(origin);
+                if self.avatar_shown()
+                    && self
+                        .scene
+                        .collider
+                        .occludes_ray(origin, dir, depth - 0.0001)
+                {
+                    return;
+                }
+                let cloth_blocked =
+                    self.scene
+                        .garment
+                        .mesh
+                        .triangles
+                        .iter()
+                        .enumerate()
+                        .any(|(face, t)| {
+                            self.cloth_face_shown(face)
+                                && picking::ray_triangle(
+                                    origin,
+                                    dir,
+                                    t.vertices.map(|v| self.scene.state.x[v]),
+                                )
+                                .is_some_and(|(d, _)| d < depth - 0.0001)
+                        });
+                if cloth_blocked {
+                    return;
+                }
+                best = distance;
+                found = Some(ChainContourPoint {
+                    panel: panel.id.clone(),
+                    hole,
+                    index,
+                });
+            };
+            for (k, name) in poly.edges.iter().enumerate() {
+                consider(None, k, name);
+            }
+            for (h, hole) in poly.holes.iter().enumerate() {
+                for (k, name) in hole.edges.iter().enumerate() {
+                    consider(Some(h), k, name);
+                }
+            }
+        }
+        found
+    }
+    /// Consume an M:N contour-point click. Returns true when the click hit a point.
+    pub(super) fn try_pick_mn_contour_point(
+        &mut self,
+        point: Option<ChainContourPoint>,
+        pointer: egui::Pos2,
+        shift_held: bool,
+    ) -> bool {
+        if self.authoring.tool != Tool::Sew || !self.authoring.sewing.chain_mode {
+            return false;
+        }
+        let completing = shift_held && self.authoring.sewing.chain_point.is_some();
+        let partial_waiting =
+            self.authoring.sewing.partial && self.authoring.sewing.start.is_some();
+        if partial_waiting && !completing {
+            return false;
+        }
+        let Some(point) = point else {
+            return false;
+        };
+        self.pick_chain_contour_point(point, pointer, shift_held);
+        true
     }
     /// Sewing › Auto sewing: sew the unsewn segments that pair up on the pieces as they are
     /// laid around the body; openings the body passes through stay open.
@@ -1056,6 +1290,7 @@ impl Atelier {
                 self.authoring.ends = sides.into_iter().flatten().collect();
             }
             self.authoring.sewing.chain_mode = chain;
+            self.authoring.sewing.chain_point = None;
         }
         if partial != self.authoring.sewing.partial {
             self.authoring.sewing.partial = partial;
@@ -1095,6 +1330,7 @@ impl Atelier {
                 self.authoring.ends = sides.into_iter().flatten().collect();
             }
             self.authoring.sewing.chain_mode = chain;
+            self.authoring.sewing.chain_point = None;
         }
         if ui
             .checkbox(
@@ -1122,6 +1358,10 @@ impl Atelier {
             ui.small(i18n::tr(
                 ui_lang,
                 "Click edges in sewing order. Enter switches A/B. Reverse changes one segment.",
+            ));
+            ui.small(i18n::tr(
+                ui_lang,
+                "Click a point, then Shift+click another point to add the segments between them.",
             ));
         } else {
             ui.small(i18n::tr(
@@ -1431,6 +1671,7 @@ pub(super) fn pick_sewing_boundary_in(
         }
     }
     authoring.error = None;
+    authoring.sewing.chain_point = None;
     super::board::select_boundary_in(authoring, edge);
     if authoring.tool == Tool::Sew {
         // A partial range already runs the way its two clicks went: keep that direction.
@@ -1642,6 +1883,187 @@ pub(super) fn resolve_partial_range(
         return None;
     }
     Some(([s.min(t), s.max(t)], s > t))
+}
+
+fn contour_ring<'a>(
+    template: &'a fashioncraft::garment::GarmentTemplate,
+    point: &ChainContourPoint,
+) -> Option<(&'a [glam::DVec2], &'a [String])> {
+    let poly = template
+        .panels
+        .iter()
+        .find(|p| p.id == point.panel)?
+        .polygon
+        .as_ref()?;
+    match point.hole {
+        None => {
+            if poly.points.len() < 3 || poly.edges.len() != poly.points.len() {
+                return None;
+            }
+            (point.index < poly.points.len())
+                .then_some((poly.points.as_slice(), poly.edges.as_slice()))
+        }
+        Some(hole) => {
+            let hole = poly.holes.get(hole)?;
+            if hole.points.len() < 3 || hole.edges.len() != hole.points.len() {
+                return None;
+            }
+            (point.index < hole.points.len())
+                .then_some((hole.points.as_slice(), hole.edges.as_slice()))
+        }
+    }
+}
+
+fn contour_edge_length(
+    template: &fashioncraft::garment::GarmentTemplate,
+    point: &ChainContourPoint,
+    edge: usize,
+) -> Option<f64> {
+    let poly = template
+        .panels
+        .iter()
+        .find(|p| p.id == point.panel)?
+        .polygon
+        .as_ref()?;
+    match point.hole {
+        None => fashioncraft::authoring::edge_length(poly, poly.edges.get(edge)?).ok(),
+        Some(hole) => {
+            let hole = poly.holes.get(hole)?;
+            let n = hole.points.len();
+            Some(hole.points[edge].distance(hole.points[(edge + 1) % n]))
+        }
+    }
+}
+
+fn walk_contour_edges(n: usize, start: usize, end: usize, forward: bool) -> Vec<(usize, bool)> {
+    let mut edges = Vec::new();
+    let mut at = start;
+    if forward {
+        while at != end {
+            edges.push((at, false));
+            at = (at + 1) % n;
+        }
+    } else {
+        while at != end {
+            at = (at + n - 1) % n;
+            edges.push((at, true));
+        }
+    }
+    edges
+}
+
+fn path_rest_length(
+    template: &fashioncraft::garment::GarmentTemplate,
+    point: &ChainContourPoint,
+    edges: &[(usize, bool)],
+) -> Option<f64> {
+    edges.iter().try_fold(0., |sum, &(edge, _)| {
+        Some(sum + contour_edge_length(template, point, edge)?)
+    })
+}
+
+/// Named sewing segments from `start` to `end` along one closed contour.
+/// The shorter rest-length path wins; equal lengths follow stored winding from
+/// the first click. Each segment keeps the click-order direction.
+pub(super) fn segments_between_contour_points(
+    template: &fashioncraft::garment::GarmentTemplate,
+    start: &ChainContourPoint,
+    end: &ChainContourPoint,
+) -> Result<Vec<BoundaryRef>, &'static str> {
+    if start.panel != end.panel || start.hole != end.hole {
+        return Err("Those points are on different contours");
+    }
+    if start.index == end.index {
+        return Err("Choose two different points on the same contour");
+    }
+    let Some((_, names)) = contour_ring(template, start) else {
+        return Err("Choose two different points on the same contour");
+    };
+    if contour_ring(template, end).is_none() {
+        return Err("Choose two different points on the same contour");
+    }
+    let n = names.len();
+    let forward = walk_contour_edges(n, start.index, end.index, true);
+    let backward = walk_contour_edges(n, start.index, end.index, false);
+    let (Some(forward_len), Some(backward_len)) = (
+        path_rest_length(template, start, &forward),
+        path_rest_length(template, start, &backward),
+    ) else {
+        return Err("Choose two different points on the same contour");
+    };
+    let chosen = if backward_len + 1e-12 < forward_len {
+        backward
+    } else {
+        forward
+    };
+    Ok(chosen
+        .into_iter()
+        .map(|(edge, reversed)| BoundaryRef {
+            reversed,
+            panel: start.panel.clone(),
+            side: fashioncraft::garment::seam::Side::Top,
+            edge: Some(names[edge].clone()),
+            range: [0., 1.],
+        })
+        .collect())
+}
+
+pub(super) fn pick_chain_contour_point_in(
+    template: &fashioncraft::garment::GarmentTemplate,
+    authoring: &mut AuthoringUi,
+    status: &mut String,
+    ui_lang: i18n::Language,
+    point: ChainContourPoint,
+    pointer: egui::Pos2,
+    shift_held: bool,
+) -> bool {
+    if authoring.tool != Tool::Sew || !authoring.sewing.chain_mode {
+        return false;
+    }
+    authoring.sewing.card = Some(pointer);
+    authoring.selection.seam_card = Some(pointer);
+    authoring.selection.panels.clear();
+    authoring.selected = Some(point.panel.clone());
+    authoring.edge = None;
+    authoring.anchor = None;
+    authoring.board.selection.clear();
+    authoring.board.point_groups.clear();
+    authoring.board.selection_panel = None;
+    authoring.selection.seam = None;
+    if shift_held && let Some(start) = authoring.sewing.chain_point.clone() {
+        match segments_between_contour_points(template, &start, &point) {
+            Ok(segments) => {
+                authoring.error = None;
+                for edge in segments {
+                    super::board::select_boundary_in(authoring, edge);
+                }
+                authoring.sewing.chain_point = Some(point);
+                *status = if sewing_sides_in(authoring).iter().all(|s| !s.is_empty()) {
+                    i18n::tr(
+                        ui_lang,
+                        "Seam preview ready · click Sew beside the cursor or press Enter",
+                    )
+                } else {
+                    i18n::tr(
+                        ui_lang,
+                        "Segments added · click more edges, or Shift+click another point",
+                    )
+                }
+                .into();
+            }
+            Err(error) => {
+                *status = i18n::tr(ui_lang, error).into();
+            }
+        }
+        return false;
+    }
+    authoring.sewing.chain_point = Some(point);
+    *status = i18n::tr(
+        ui_lang,
+        "Point selected · Shift+click another point on this contour",
+    )
+    .into();
+    false
 }
 
 #[cfg(test)]
@@ -3605,6 +4027,184 @@ mod tests {
         assert_eq!(
             status,
             "Seam preview ready · click Sew beside the cursor or press Enter"
+        );
+    }
+
+    fn mn_rect_template() -> fashioncraft::garment::GarmentTemplate {
+        use fashioncraft::authoring::{self, Command};
+        use fashioncraft::garment::{GarmentTemplate, meshing::MeshingSettings};
+        use glam::DVec2;
+        let mut t = GarmentTemplate::two_panel_demo();
+        t.version = 2;
+        t.panels.clear();
+        t.seams.clear();
+        let fabric = t.fabrics[0].id.clone();
+        t = authoring::apply(
+            &t,
+            Command::Polygon {
+                points: vec![
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(0.40, 0.0),
+                    DVec2::new(0.40, 0.20),
+                    DVec2::new(0.0, 0.20),
+                ],
+                tangents: vec![],
+                meshing: MeshingSettings::default(),
+                fabric,
+                replace: false,
+            },
+        )
+        .unwrap()
+        .template;
+        t.panels[0].id = "piece".into();
+        t
+    }
+
+    fn mn_point(index: usize) -> ChainContourPoint {
+        ChainContourPoint {
+            panel: "piece".into(),
+            hole: None,
+            index,
+        }
+    }
+
+    fn mn_edge_names(refs: &[BoundaryRef]) -> Vec<(String, bool)> {
+        refs.iter()
+            .map(|r| (r.edge.clone().unwrap(), r.reversed))
+            .collect()
+    }
+
+    #[test]
+    fn mn_shift_select_takes_the_segments_between_two_contour_points() {
+        let t = mn_rect_template();
+        let forward = segments_between_contour_points(&t, &mn_point(0), &mn_point(2)).unwrap();
+        assert_eq!(
+            mn_edge_names(&forward),
+            vec![("edge_1".into(), false), ("edge_2".into(), false)]
+        );
+        let backward = segments_between_contour_points(&t, &mn_point(1), &mn_point(0)).unwrap();
+        assert_eq!(mn_edge_names(&backward), vec![("edge_1".into(), true)]);
+        let around = segments_between_contour_points(&t, &mn_point(0), &mn_point(3)).unwrap();
+        assert_eq!(mn_edge_names(&around), vec![("edge_4".into(), true)]);
+        assert_eq!(
+            segments_between_contour_points(&t, &mn_point(1), &mn_point(1)).unwrap_err(),
+            "Choose two different points on the same contour"
+        );
+        let mut other = mn_point(0);
+        other.panel = "missing".into();
+        assert_eq!(
+            segments_between_contour_points(&t, &mn_point(0), &other).unwrap_err(),
+            "Those points are on different contours"
+        );
+    }
+
+    #[test]
+    fn mn_shift_select_uses_hole_contours_and_ignores_a_plain_click() {
+        use fashioncraft::garment::domain::Hole;
+        use glam::DVec2;
+        let mut t = mn_rect_template();
+        t.panels[0].polygon.as_mut().unwrap().holes.push(Hole {
+            points: vec![
+                DVec2::new(0.10, 0.05),
+                DVec2::new(0.10, 0.15),
+                DVec2::new(0.20, 0.15),
+                DVec2::new(0.20, 0.05),
+            ],
+            edges: (0..4).map(|i| format!("hole_{i}")).collect(),
+        });
+        let start = ChainContourPoint {
+            panel: "piece".into(),
+            hole: Some(0),
+            index: 0,
+        };
+        let end = ChainContourPoint {
+            panel: "piece".into(),
+            hole: Some(0),
+            index: 2,
+        };
+        let segs = segments_between_contour_points(&t, &start, &end).unwrap();
+        assert_eq!(
+            mn_edge_names(&segs),
+            vec![("hole_0".into(), false), ("hole_1".into(), false)]
+        );
+        assert_eq!(
+            segments_between_contour_points(&t, &mn_point(0), &end).unwrap_err(),
+            "Those points are on different contours"
+        );
+
+        let mut authoring = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        authoring.sewing.chain_mode = true;
+        let mut status = String::new();
+        pick_chain_contour_point_in(
+            &t,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            mn_point(0),
+            egui::pos2(10., 10.),
+            false,
+        );
+        assert!(authoring.sewing.sides[0].is_empty());
+        assert_eq!(authoring.sewing.chain_point, Some(mn_point(0)));
+        pick_chain_contour_point_in(
+            &t,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            mn_point(2),
+            egui::pos2(20., 20.),
+            false,
+        );
+        assert!(
+            authoring.sewing.sides[0].is_empty(),
+            "a second click without Shift only moves the start point"
+        );
+        assert_eq!(authoring.sewing.chain_point, Some(mn_point(2)));
+        pick_chain_contour_point_in(
+            &t,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            mn_point(0),
+            egui::pos2(10., 10.),
+            true,
+        );
+        assert_eq!(
+            mn_edge_names(&authoring.sewing.sides[0]),
+            vec![("edge_3".into(), false), ("edge_4".into(), false)]
+        );
+        authoring.sewing.active = 1;
+        pick_chain_contour_point_in(
+            &t,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            start.clone(),
+            egui::pos2(12., 12.),
+            false,
+        );
+        pick_chain_contour_point_in(
+            &t,
+            &mut authoring,
+            &mut status,
+            i18n::Language::English,
+            end,
+            egui::pos2(22., 22.),
+            true,
+        );
+        assert_eq!(
+            mn_edge_names(&authoring.sewing.sides[1]),
+            vec![("hole_0".into(), false), ("hole_1".into(), false)]
+        );
+        assert_eq!(
+            status,
+            i18n::tr(
+                i18n::Language::English,
+                "Seam preview ready · click Sew beside the cursor or press Enter"
+            )
         );
     }
 }

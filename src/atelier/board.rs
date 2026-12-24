@@ -3864,6 +3864,12 @@ impl Atelier {
                         self.authoring.error = None;
                     }
                 }
+            } else if self.try_pick_mn_contour_point(
+                self.sewing_contour_point_2d(rect, pos),
+                pos,
+                response.ctx.input(|i| i.modifiers.shift),
+            ) {
+                // M:N sewing: a contour point starts a range; Shift+click adds the segments.
             } else if self.authoring.tool == Tool::Sew
                 && self.authoring.sewing.partial
                 && let Some((start, _)) = self.authoring.sewing.start.clone()

@@ -3534,6 +3534,17 @@ pub(super) fn chinese(text: &str) -> Option<&'static str> {
         }
         "New project · draw a piece or pick a template" => "新项目 · 绘制裁片或选择一个模板",
         "Nothing to export yet: the project has no pieces" => "还没有可导出的内容：项目没有裁片",
+        "Click a point, then Shift+click another point to add the segments between them." => {
+            "单击一个点，再按住 Shift 单击另一个点，即可加入这两点之间的全部线段。"
+        }
+        "Choose two different points on the same contour" => "请在同一轮廓上选择两个不同的点",
+        "Point selected · Shift+click another point on this contour" => {
+            "已选中点 · 按住 Shift 单击此轮廓上的另一个点"
+        }
+        "Segments added · click more edges, or Shift+click another point" => {
+            "已加入线段 · 继续单击边，或按住 Shift 单击另一个点"
+        }
+        "Those points are on different contours" => "这两个点不在同一轮廓上",
         "VIEWPORT DISPLAY" => "视口显示",
         "Anti-aliasing" => "抗锯齿",
         "Off" => "关",
