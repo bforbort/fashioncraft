@@ -2675,6 +2675,9 @@ fn spanish(text: &str) -> Option<&'static str> {
         "Seam links" => "Enlaces de costura",
         "Segment" => "Segmento",
         "Segment lengths" => "Largos de los segmentos",
+        "Segments added · click more edges, or Shift+click another point" => {
+            "Segmentos añadidos · haz clic en más bordes, o Mayús+clic en otro punto"
+        }
         "Select A then B in either view. Ranges use rest length, in mm." => {
             "Elige A y luego B en cualquier vista. Los tramos usan el largo en reposo, en mm."
         }
@@ -2964,6 +2967,9 @@ fn spanish(text: &str) -> Option<&'static str> {
         "Choose two boundaries in 2D or 3D, then create the seam in Properties" => {
             "Elige dos bordes en 2D o 3D y crea la costura en Propiedades"
         }
+        "Choose two different points on the same contour" => {
+            "Elige dos puntos distintos del mismo contorno"
+        }
         "Choose two different positions on the boundary" => {
             "Elige dos posiciones distintas del borde"
         }
@@ -3160,6 +3166,9 @@ fn spanish(text: &str) -> Option<&'static str> {
         }
         "Pick partial range (two clicks)" => "Elegir tramo parcial (dos clics)",
         "Pick two different points" => "Elige dos puntos distintos",
+        "Point selected · Shift+click another point on this contour" => {
+            "Punto seleccionado · Mayús+clic en otro punto de este contorno"
+        }
         "Pieces arranged · Ctrl+Z undoes it" => "Piezas colocadas · Ctrl+Z lo deshace",
         "Pieces merged along the seam" => "Piezas unidas por la costura",
         "Points arranged · Ctrl+Z undoes it" => "Puntos colocados · Ctrl+Z lo deshace",
@@ -3308,6 +3317,9 @@ fn spanish(text: &str) -> Option<&'static str> {
             "Cámara · vistas estándar, proyección y encuadre"
         }
         "Circle / ellipse" => "Círculo / elipse",
+        "Click a point, then Shift+click another point to add the segments between them." => {
+            "Haz clic en un punto y luego Mayús+clic en otro para añadir los segmentos entre ellos."
+        }
         "Click a segment" => "Haz clic en un segmento",
         "Click edges in sewing order. Enter switches A/B. Reverse changes one segment." => {
             "Haz clic en los bordes en orden de costura. Intro cambia A/B. Invertir cambia un segmento."
@@ -6362,6 +6374,7 @@ fn ux_spanish(text: &str) -> Option<&'static str> {
         "Frozen pieces are held already; unfreeze them to pin single points" => {
             "Las piezas congeladas ya están sujetas; descongélalas para fijar puntos sueltos"
         }
+        "Those points are on different contours" => "Esos puntos están en contornos distintos",
         "Those points are pinned already" => "Esos puntos ya están fijados",
         "No pins there" => "No hay alfileres ahí",
         "Click another internal line of this piece · Esc cancels" => {

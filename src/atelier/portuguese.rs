@@ -410,6 +410,19 @@ pub(super) fn portuguese(text: &str) -> Option<&'static str> {
         "Relaxed" => "Relaxado",
         "Rest" => "Repouso",
         "Step" => "Passo",
+        "Click a point, then Shift+click another point to add the segments between them." => {
+            "Clique em um ponto e depois Shift+clique em outro para adicionar os segmentos entre eles."
+        }
+        "Choose two different points on the same contour" => {
+            "Escolha dois pontos diferentes no mesmo contorno"
+        }
+        "Point selected · Shift+click another point on this contour" => {
+            "Ponto selecionado · Shift+clique em outro ponto deste contorno"
+        }
+        "Segments added · click more edges, or Shift+click another point" => {
+            "Segmentos adicionados · clique em mais bordas, ou Shift+clique em outro ponto"
+        }
+        "Those points are on different contours" => "Esses pontos estão em contornos diferentes",
         "To the start" => "Início",
         "Play" => "Reproduzir",
         "Pause" => "Pausar",
