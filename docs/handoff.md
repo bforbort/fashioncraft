@@ -2,7 +2,7 @@
 
 ## M:N sewing: Shift+click a contour-point range — 24 December 2026
 
-In **Sew → Multiple edges per side**, click an outline or hole corner, then Shift+click another corner on the same contour. The shorter rest-length path of named segments is appended to the active side, in click order. A click without Shift only sets or moves the start point. Different contours, or the same point twice, leave the chain unchanged. Edge clicks still add one segment. Internal-line anchors are unchanged. CPU coverage: `sewing_ui::tests::mn_shift_select_takes_the_segments_between_two_contour_points` and `mn_shift_select_uses_hole_contours_and_ignores_a_plain_click`. Native window acceptance was not run.
+In **Sew → Multiple edges per side**, click an outline or hole corner, then Shift+click another corner on the same contour. The shorter rest-length path of named segments is appended to the active side, in click order. A click without Shift only sets or moves the start point. When no start point is set on that contour (for example after clicking edges), Shift+click continues from the corner where the active side's last segment ends; if the range would run back over that clicked edge, the edge is reversed instead so it is never listed twice. With neither, Shift+click sets the start point. The same point twice leaves the chain unchanged. Edge clicks still add one segment. Internal-line anchors are unchanged. CPU coverage: `sewing_ui::tests::mn_shift_select_takes_the_segments_between_two_contour_points`, `mn_shift_select_uses_hole_contours_and_ignores_a_plain_click` and `mn_shift_select_continues_from_the_last_selected_segment`. Native window acceptance was not run.
 
 ## v0.2.9 community fixes (`t3/v029-comunidad` from `89979c7`) — 18 December 2026
 

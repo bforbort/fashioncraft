@@ -1195,15 +1195,16 @@ impl Atelier {
         if self.authoring.tool != Tool::Sew || !self.authoring.sewing.chain_mode {
             return false;
         }
-        let completing = shift_held && self.authoring.sewing.chain_point.is_some();
+        let Some(point) = point else {
+            return false;
+        };
+        let completing = shift_held
+            && chain_range_start(&self.project.template, &self.authoring, &point).is_some();
         let partial_waiting =
             self.authoring.sewing.partial && self.authoring.sewing.start.is_some();
         if partial_waiting && !completing {
             return false;
         }
-        let Some(point) = point else {
-            return false;
-        };
         self.pick_chain_contour_point(point, pointer, shift_held);
         true
     }
@@ -1962,6 +1963,60 @@ fn path_rest_length(
     })
 }
 
+/// Contour corner where a chain segment ends in its sewing direction, when that
+/// end is a full corner of an outline or hole edge.
+fn chain_segment_end_point(
+    template: &fashioncraft::garment::GarmentTemplate,
+    edge: &BoundaryRef,
+) -> Option<ChainContourPoint> {
+    let name = edge.edge.as_ref()?;
+    let poly = template
+        .panels
+        .iter()
+        .find(|p| p.id == edge.panel)?
+        .polygon
+        .as_ref()?;
+    let (hole, k, n) = if let Some(k) = poly.edges.iter().position(|e| e == name) {
+        (None, k, poly.points.len())
+    } else {
+        poly.holes.iter().enumerate().find_map(|(h, hole)| {
+            let k = hole.edges.iter().position(|e| e == name)?;
+            Some((Some(h), k, hole.points.len()))
+        })?
+    };
+    let index = if edge.reversed {
+        (edge.range[0] <= 1e-9).then_some(k)?
+    } else {
+        (edge.range[1] >= 1. - 1e-9).then_some((k + 1) % n)?
+    };
+    Some(ChainContourPoint {
+        panel: edge.panel.clone(),
+        hole,
+        index,
+    })
+}
+
+/// Start of a Shift+click range ending at `end`: the remembered start point, or
+/// else the end of the active side's last segment, when it lies on `end`'s contour.
+fn chain_range_start(
+    template: &fashioncraft::garment::GarmentTemplate,
+    authoring: &AuthoringUi,
+    end: &ChainContourPoint,
+) -> Option<ChainContourPoint> {
+    let same_contour = |p: &ChainContourPoint| p.panel == end.panel && p.hole == end.hole;
+    authoring
+        .sewing
+        .chain_point
+        .clone()
+        .filter(same_contour)
+        .or_else(|| {
+            authoring.sewing.sides[authoring.sewing.active]
+                .last()
+                .and_then(|edge| chain_segment_end_point(template, edge))
+                .filter(same_contour)
+        })
+}
+
 /// Named sewing segments from `start` to `end` along one closed contour.
 /// The shorter rest-length path wins; equal lengths follow stored winding from
 /// the first click. Each segment keeps the click-order direction.
@@ -2030,9 +2085,22 @@ pub(super) fn pick_chain_contour_point_in(
     authoring.board.point_groups.clear();
     authoring.board.selection_panel = None;
     authoring.selection.seam = None;
-    if shift_held && let Some(start) = authoring.sewing.chain_point.clone() {
+    if shift_held && let Some(start) = chain_range_start(template, authoring, &point) {
+        let from_segment = authoring.sewing.chain_point.as_ref() != Some(&start);
         match segments_between_contour_points(template, &start, &point) {
-            Ok(segments) => {
+            Ok(mut segments) => {
+                let active = authoring.sewing.active;
+                let retraces = from_segment
+                    && matches!(
+                        (segments.first(), authoring.sewing.sides[active].last()),
+                        (Some(first), Some(last)) if first.panel == last.panel && first.edge == last.edge
+                    );
+                if retraces && let Some(last) = authoring.sewing.sides[active].last_mut() {
+                    // A clicked edge has no chosen direction yet: turn it toward the
+                    // point instead of running back over it.
+                    last.reversed = !last.reversed;
+                    segments.remove(0);
+                }
                 authoring.error = None;
                 for edge in segments {
                     super::board::select_boundary_in(authoring, edge);
@@ -4095,6 +4163,83 @@ mod tests {
         assert_eq!(
             segments_between_contour_points(&t, &mn_point(0), &other).unwrap_err(),
             "Those points are on different contours"
+        );
+    }
+
+    #[test]
+    fn mn_shift_select_continues_from_the_last_selected_segment() {
+        let t = mn_rect_template();
+        let mut authoring = AuthoringUi {
+            tool: Tool::Sew,
+            ..Default::default()
+        };
+        authoring.sewing.chain_mode = true;
+        let mut status = String::new();
+        let edge = |name: &str, reversed: bool| BoundaryRef {
+            reversed,
+            panel: "piece".into(),
+            side: fashioncraft::garment::seam::Side::Top,
+            edge: Some(name.into()),
+            range: [0., 1.],
+        };
+        let mut shift_click = |authoring: &mut AuthoringUi, point: ChainContourPoint| {
+            pick_chain_contour_point_in(
+                &t,
+                authoring,
+                &mut status,
+                i18n::Language::English,
+                point,
+                egui::pos2(10., 10.),
+                true,
+            )
+        };
+
+        super::super::board::select_boundary_in(&mut authoring, edge("edge_1", false));
+        shift_click(&mut authoring, mn_point(2));
+        assert_eq!(
+            mn_edge_names(&authoring.sewing.sides[0]),
+            vec![("edge_1".into(), false), ("edge_2".into(), false)],
+            "Shift+click after an edge click runs from that edge's end"
+        );
+        assert_eq!(authoring.sewing.chain_point, Some(mn_point(2)));
+
+        authoring.sewing.active = 1;
+        authoring.sewing.chain_point = None;
+        super::super::board::select_boundary_in(&mut authoring, edge("edge_1", true));
+        shift_click(&mut authoring, mn_point(3));
+        assert_eq!(
+            mn_edge_names(&authoring.sewing.sides[1]),
+            vec![("edge_1".into(), true), ("edge_4".into(), true)],
+            "a reversed segment ends at its first stored corner"
+        );
+
+        authoring.sewing.active = 0;
+        authoring.sewing.chain_point = None;
+        let mut partial = edge("edge_3", false);
+        partial.range = [0., 0.5];
+        super::super::board::select_boundary_in(&mut authoring, partial);
+        let before = authoring.sewing.sides[0].len();
+        shift_click(&mut authoring, mn_point(0));
+        assert_eq!(
+            authoring.sewing.sides[0].len(),
+            before,
+            "a segment ending mid-edge gives no range start"
+        );
+        assert_eq!(
+            authoring.sewing.chain_point,
+            Some(mn_point(0)),
+            "Shift+click without a range start still sets the start point"
+        );
+
+        authoring.sewing.active = 1;
+        authoring.sewing.sides[1].clear();
+        authoring.sewing.chain_point = None;
+        super::super::board::select_boundary_in(&mut authoring, edge("edge_1", false));
+        shift_click(&mut authoring, mn_point(0));
+        assert_eq!(
+            mn_edge_names(&authoring.sewing.sides[1]),
+            vec![("edge_1".into(), true)],
+            "a range that would run back over the clicked edge turns that edge instead"
         );
     }
 
